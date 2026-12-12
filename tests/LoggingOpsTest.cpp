@@ -5,6 +5,7 @@
 #include "LoggingOps.hpp"
 #include "FileOps.hpp"
 #include "CommonFunc.hpp"
+#include "../src/SafeFile.hpp"   // internal helper under test
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,8 @@
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #endif
 
 using namespace logger;
@@ -235,6 +238,74 @@ TEST(LoggingOpsFailureTest, writeFailureAfterOpenIsReportedAndFlushReturns)
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+namespace
+{
+    // Temp dir that is removed (and umask restored) on every exit path
+    struct SecDir
+    {
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("logger_sec_" + CommonTestDataGenerator::generateRandomText(8));
+        mode_t oldMask;
+        SecDir() : oldMask(::umask(0)) { std::filesystem::create_directories(dir); }
+        ~SecDir() { ::umask(oldMask); std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    };
+
+    std::string slurp(const std::filesystem::path& p)
+    {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+}
+
+// LOG-01: a symlink planted at the log path must not redirect log writes into the link target.
+TEST(LoggingOpsSecurityTest, symlinkAtLogPathIsNotFollowed)
+{
+    SecDir sd;
+    const auto victim = sd.dir / "victim.txt";
+    { std::ofstream(victim) << "precious\n"; }
+    std::filesystem::create_symlink(victim, sd.dir / "app.log");
+
+    bool sawError = false;
+    {
+        QuietFileOps file(1024 * 1024, "app.log", sd.dir.string());
+        file.write(std::string("record that must not reach the victim"));
+        file.flush();
+        sawError = !file.getAllExceptions().empty();
+    }
+    EXPECT_EQ("precious\n", slurp(victim));
+    EXPECT_TRUE(sawError) << "the refused open was not reported";
+}
+
+// NEW-2: new log files are created 0640, not world-readable.
+TEST(LoggingOpsSecurityTest, newLogFileIsCreatedWithMode0640)
+{
+    SecDir sd;   // umask is 0 here, so the mode is exactly what the library asked for
+    {
+        QuietFileOps file(1024 * 1024, "mode.log", sd.dir.string());
+        file.write(std::string("hello"));
+        file.flush();
+    }
+    struct stat st{};
+    ASSERT_EQ(0, ::stat((sd.dir / "mode.log").c_str(), &st));
+    EXPECT_EQ(0640, st.st_mode & 0777);
+    EXPECT_EQ("hello\n", slurp(sd.dir / "mode.log"));
+}
+
+// A FIFO at the log path must be refused without blocking the writer.
+TEST(LoggingOpsSecurityTest, fifoAtLogPathIsRefusedWithoutHanging)
+{
+    SecDir sd;
+    ASSERT_EQ(0, ::mkfifo((sd.dir / "pipe.log").c_str(), 0600));
+    auto done = std::async(std::launch::async, [&]
+    {
+        QuietFileOps file(1024 * 1024, "pipe.log", sd.dir.string());
+        file.write(std::string("data"));
+        file.flush();
+        return !file.getAllExceptions().empty();
+    });
+    ASSERT_EQ(std::future_status::ready, done.wait_for(std::chrono::seconds(10))) << "writer blocked on a FIFO";
+    EXPECT_TRUE(done.get());
+}
 #endif
 
 #include "LogHelper.hpp"
@@ -402,6 +473,49 @@ TEST(LoggingOpsChunkTest, exceptionLogEscapesNewlinesInWhat)
     EXPECT_EQ(std::string::npos, content.find('\x1b')) << content;
     EXPECT_NE(std::string::npos, content.find("path/a\\nFORGED-LINE\\x1b[31m")) << content;
 }
+
+#ifndef _WIN32
+// Only regular files are valid log destinations: a device node is refused, not written to.
+// Tested on the internal helper, because the sinks have other checks that would also fail here.
+TEST(LoggingOpsSecurityTest, deviceNodeIsRefusedByTheOpenHelper)
+{
+    EXPECT_EQ(logger::detail::OpenResult::OpenFailed,
+              logger::detail::writeLogFile("/dev/null", logger::detail::OpenMode::Append, "data"));
+}
+
+// LOG-01 for the exception log: a symlink at LoggingExceptionsList.txt must not be followed.
+TEST(LoggingOpsSecurityTest, symlinkAtExceptionLogIsNotFollowed)
+{
+    SecDir sd;
+    const auto victim = sd.dir / "victim.txt";
+    { std::ofstream(victim) << "precious\n"; }
+    std::filesystem::create_symlink(victim, sd.dir / "LoggingExceptionsList.txt");
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    {
+        RecordingSink sink;
+        sink.addRaisedException(std::make_exception_ptr(std::runtime_error("must not reach the victim")));
+    }
+    EXPECT_EQ("precious\n", slurp(victim));
+}
+
+// The exception log itself is created 0640.
+TEST(LoggingOpsSecurityTest, exceptionLogIsCreatedWithMode0640)
+{
+    SecDir sd;
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    {
+        RecordingSink sink;
+        sink.addRaisedException(std::make_exception_ptr(std::runtime_error("recorded")));
+    }
+    struct stat st{};
+    ASSERT_EQ(0, ::stat((sd.dir / "LoggingExceptionsList.txt").c_str(), &st));
+    EXPECT_EQ(0640, st.st_mode & 0777);
+}
+#endif
 
 // Pins the chunk/NUL contract the string-backed queue must keep: a chunk ends at its first '\0'
 // when written, and the next chunk still starts at byte bufferSize - 1 of the record.

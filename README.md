@@ -112,6 +112,8 @@ c++ app.cpp $(pkg-config --cflags --libs --static logger)   # one-liner needs a 
 
 File logging is chosen at build time. If `LOGGER_FILE_SIZE` is not set the maximum log file size is 1,024,000 bytes; the removed `buildNinstall.sh` defaulted to `10MB`, so pass `-DLOGGER_FILE_SIZE=10MB` to keep that rotation threshold: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
 
+On POSIX systems the log file and the exception file (`LoggingExceptionsList.txt`, in the current directory) are opened without following a symlink at the final path component, only if they are regular files, and are created with mode `0640` (subject to the umask). A planted symlink at the log path is refused instead of redirecting records into its target; if the configured log path is refused at startup the logger falls back to console output. Parent directories are not checked: a symlinked directory component is still followed. On Windows (MinGW) there is no symlink protection and the default file mode applies.
+
 **Packages** (run in the build directory after a Release build; `cpack` has no `sudo` step):
 
 | Command | Result |

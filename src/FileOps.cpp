@@ -27,6 +27,7 @@
  */
 #include "FileOps.hpp"
 #include "Clock.hpp"
+#include "SafeFile.hpp"
 
 #include <tuple>
 #include <memory>
@@ -69,12 +70,7 @@ static constexpr std::string_view DEFAULT_FILE_EXTN = ".txt";
 {
     if (fileExists(file))
     {
-        std::ofstream outFile(file, std::ios::out | std::ios::trunc);
-        if (outFile.is_open())
-        {
-            outFile.close();
-            return true;
-        }
+        return detail::writeLogFile(file, detail::OpenMode::Truncate, {}) == detail::OpenResult::Ok;
     }
     return false;
 }
@@ -84,13 +80,7 @@ static constexpr std::string_view DEFAULT_FILE_EXTN = ".txt";
     if (file.empty() || fileExists(file))
         return false;
     
-    std::ofstream FILE(file);
-    if (FILE.is_open())
-    {
-        FILE.close();
-        return true;
-    }
-    return false;
+    return detail::writeLogFile(file, detail::OpenMode::CreateOnly, {}) == detail::OpenResult::Ok;
 }
 
 /*static*/ bool FileOps::readFileByteRange(FileOps& file,
@@ -345,12 +335,7 @@ bool FileOps::createFile()
         // Check and create under the lock; append mode never truncates a file another thread just created
         if (!fileExists())
         {
-            std::ofstream file(m_FilePathObj, std::ios::app);
-            if (file.is_open())
-            {
-                file.close();
-                retVal = true;
-            }
+            retVal = detail::writeLogFile(m_FilePathObj, detail::OpenMode::CreateOnly, {}) == detail::OpenResult::Ok;
         }
     }
     return retVal;
@@ -430,12 +415,7 @@ bool FileOps::clearFile()
 
     if (fileExists())
     {
-        std::ofstream file(m_FilePathObj, std::ios::out | std::ios::trunc);
-        if (file.is_open())
-        {
-            file.close();
-            retVal = true;
-        }
+        retVal = detail::writeLogFile(m_FilePathObj, detail::OpenMode::Truncate, {}) == detail::OpenResult::Ok;
     }
     fileLock.unlock();
     return retVal;
@@ -517,32 +497,30 @@ void FileOps::writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr& ex
         std::string errMsg;
         std::unique_lock<std::mutex> fileLock(m_FileOpsMutex);
 
-        std::ofstream file(m_FilePathObj, std::ios::out | std::ios::app | std::ios::binary);
-        if (file.is_open())
+        // Build the batch, then write it with one open/write/close that refuses a symlink (LOG-01)
+        std::string batch;
+        while (!dataQueue.empty())
         {
-            while (!dataQueue.empty())
-            {
-                file << dataQueue.front().c_str();
-                file.put(file.widen('\n'));   // what std::endl wrote; close() below flushes the whole batch once
-                dataQueue.pop();
-            }
-            file.close();
-            // Opening can succeed while writing fails later (e.g. disk full); report it instead of dropping silently
-            if (file.fail())
-            {
-                std::ostringstream osstr;
-                osstr << "WRITING_ERROR : [" << std::this_thread::get_id() << "]: Failed writing log data to file ["
-                      << m_FilePathObj.string() << "]\n";
-                errMsg = osstr.str();
-            }
+            batch += dataQueue.front().c_str();   // a chunk ends at its first NUL, as before
+            batch += '\n';
+            dataQueue.pop();
         }
-        else
+        const auto result = detail::writeLogFile(m_FilePathObj, detail::OpenMode::Append, batch);
+        if (result == detail::OpenResult::OpenFailed)
         {
             std::ostringstream osstr;
             osstr << "WRITING_ERROR : [";
             osstr << std::this_thread::get_id();
             osstr << "]: File [" << m_FilePathObj.string();
             osstr << "] can not be opened to write log data: " << "\n";
+            errMsg = osstr.str();
+        }
+        else if (result == detail::OpenResult::WriteFailed)
+        {
+            // Opening can succeed while writing fails later (e.g. disk full); report it instead of dropping silently
+            std::ostringstream osstr;
+            osstr << "WRITING_ERROR : [" << std::this_thread::get_id() << "]: Failed writing log data to file ["
+                  << m_FilePathObj.string() << "]\n";
             errMsg = osstr.str();
         }
         fileLock.unlock();

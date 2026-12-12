@@ -28,6 +28,7 @@
 
 #include "LoggingOps.hpp"
 #include "Logger.hpp"
+#include "SafeFile.hpp"
 #include "Clock.hpp"
 
 #include <sstream>
@@ -429,23 +430,21 @@ void LoggingOps::collectAndPrintExceptions()
         auto filePathObj = std::filesystem::path(currFilePath + m_ExcpLogFileName.data());
 
         std::unique_lock<std::mutex> fileLock(m_excpFileMtx);
-        std::ofstream excpFile(filePathObj, std::ios::app | std::ios::binary);
-        if (excpFile.is_open())
+        std::string text;
+        for (const auto& excp : m_excpPtrVec)
         {
-            for (const auto& excp : m_excpPtrVec)
+            try
             {
-                try
-                {
-                    if (excp)
-                        std::rethrow_exception(excp);
-                }
-                catch(const std::exception& e)
-                {
-                    excpFile << constructMsg(e);
-                }
+                if (excp)
+                    std::rethrow_exception(excp);
             }
-            excpFile.close();
+            catch(const std::exception& e)
+            {
+                text += constructMsg(e);
+            }
         }
+        // No symlink at the final component, mode 0640 (LOG-01 / NEW-2); a refused open drops the report as before
+        (void)detail::writeLogFile(filePathObj, detail::OpenMode::Append, text);
         fileLock.unlock();
     }
 }
