@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(Logger
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Thread-safe C++20 logging library"
     HOMEPAGE_URL "https://github.com/noukutech/Logger"
     LANGUAGES CXX)
@@ -103,7 +103,11 @@ target_include_directories(logger
         "${LOGGER_GEN_DIR}"                  # must stay before include/ (ENV_VARS.hpp shadowing)
         "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(logger PUBLIC Threads::Threads)
-set_target_properties(logger PROPERTIES OUTPUT_NAME logger DEBUG_POSTFIX _d)
+# BufferQ (the element type of LoggingOps::writeToOutStreamObject) is part of the shared-library ABI,
+# so a sink built against other headers must not load this library. Same policy as the package
+# version file (SameMinorVersion): any 0.x change in layout bumps the soname.
+set_target_properties(logger PROPERTIES OUTPUT_NAME logger DEBUG_POSTFIX _d
+    VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
 
 function(logger_set_warnings target)
     if(MSVC)

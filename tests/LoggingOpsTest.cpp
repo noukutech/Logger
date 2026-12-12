@@ -372,6 +372,22 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 #pragma GCC diagnostic pop
 #endif
 
+// Pins the chunk/NUL contract the string-backed queue must keep: a chunk ends at its first '\0'
+// when written, and the next chunk still starts at byte bufferSize - 1 of the record.
+TEST(LoggingOpsChunkTest, embeddedNulEndsItsChunkAndNextChunkStartsAtBoundary)
+{
+    RecordingSink sink;
+    std::string rec(100, 'a');
+    rec.push_back('\0');
+    rec.append(5000, 'b');                       // chunk 0: 100 'a', NUL, then text hidden by the NUL
+    sink.write(std::string_view(rec));
+    sink.flush();
+    const auto out = sink.written();
+    ASSERT_EQ(2u, out.size());
+    EXPECT_EQ(std::string(100, 'a'), out[0]);
+    EXPECT_EQ(std::string(rec.size() - (bufferSize - 1), 'b'), out[1]);
+}
+
 // Regression: push() added all chunks to m_pushedSeq only after every chunk was stored. If a later
 // chunk's allocation threw, the stored chunks were written but never counted as accepted, so
 // m_writtenSeq ran ahead and a later flush() could return before its own record was attempted.
