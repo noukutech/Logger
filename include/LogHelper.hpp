@@ -72,12 +72,6 @@ namespace logger
     inline Logger loggerObj("%Y%m%d_%H%M%S");
 
     /**
-     * @brief Optional observer called with each formatted record by logMsg(), before it is
-     * enqueued, on the logging thread. Null by default. Set it before logging starts; it is not synchronized.
-     */
-    inline void (*recordTap)(const std::string&) = nullptr;
-
-    /**
      * @brief The stream object for logging operations.
      * This object is used to write log messages
      * either to console or to a file, depending on the configuration.
@@ -168,8 +162,6 @@ namespace logger
         // point of time.
         // Format outside the lock; raceMtx now only orders sink pushes.
         auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, {}, format_str, args...);
-        if (recordTap)
-            recordTap(record);
         std::lock_guard<std::mutex> raceLock(raceMtx);
         loggingOps << record;
     }

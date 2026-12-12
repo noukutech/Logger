@@ -15,19 +15,15 @@
 
 using namespace logger;
 
-// Last record formatted by logMsg() on this thread, captured through logger::recordTap.
-static std::string& lastRecord()
+// Everything the console sink wrote since the last call; capture is then restarted.
+// The sink is flushed first so records from other threads are included.
+static std::string drainSinkOutput()
 {
-    static thread_local std::string* rec = new std::string;  // leaked on purpose: must outlive thread-local destructors that log
-    return *rec;
+    logger::loggingOps.flush();
+    auto out = testing::internal::GetCapturedStdout();
+    testing::internal::CaptureStdout();
+    return out;
 }
-static std::vector<std::string>& allRecords()
-{
-    static thread_local std::vector<std::string>* recs = new std::vector<std::string>;  // leaked on purpose, see lastRecord()
-    return *recs;
-}
-static const bool recordTapInstalled =
-    (logger::recordTap = [](const std::string& r) { lastRecord() = r; allRecords().push_back(r); }, true);
 
 // A formatter that logs while it is being formatted (nested log call on the same thread).
 struct NestedLogger { int v; };
@@ -48,6 +44,10 @@ struct LogsOnDestroy
 
 class LoggerTest : public CommonTestDataGenerator
 {
+    protected:
+        void SetUp() override { testing::internal::CaptureStdout(); }
+        void TearDown() override { (void)drainSinkOutput(); (void)testing::internal::GetCapturedStdout(); }
+
     public:
         std::vector<std::string_view> logTypeStringVec = 
             { "ERR", "INF", "WARN", "DBG", "FATAL", "ASRT", "DEFAULT" };
@@ -79,7 +79,7 @@ class LoggerTest : public CommonTestDataGenerator
             const std::string_view marker,
             const std::string_view logMsg = "") noexcept
         {
-            const std::string& logStream = lastRecord();
+            const std::string logStream = drainSinkOutput();
             std::ostringstream oss;
             oss << std::this_thread::get_id();
             EXPECT_TRUE(logStream.find(oss.str()) != std::string::npos)
@@ -482,19 +482,25 @@ TEST(LoggerConversionTest, malformedQuotedFormatKeptVerbatim)
 // overwrote the outer record's prefix and body.
 TEST_F(LoggerTest, nestedLogCallKeepsOuterRecordIntact)
 {
-    allRecords().clear();
+    (void)drainSinkOutput();
     LOG_INFO("OUTER-BODY {}", NestedLogger{7});
-    ASSERT_EQ(2u, allRecords().size());
-    EXPECT_NE(std::string::npos, allRecords()[0].find("INNER-BODY 7"));
-    EXPECT_EQ(std::string::npos, allRecords()[0].find("OUTER-BODY"));
-    EXPECT_NE(std::string::npos, allRecords()[1].find("OUTER-BODY 7"));
-    EXPECT_EQ(std::string::npos, allRecords()[1].find("INNER-BODY"));
-    EXPECT_NE(std::string::npos, allRecords()[1].find("nestedLogCallKeepsOuterRecordIntact"));
+    std::istringstream lines(drainSinkOutput());
+    std::vector<std::string> recs;
+    for (std::string l; std::getline(lines, l);)
+        if (!l.empty())
+            recs.push_back(l);
+    ASSERT_EQ(2u, recs.size());
+    EXPECT_NE(std::string::npos, recs[0].find("INNER-BODY 7"));
+    EXPECT_EQ(std::string::npos, recs[0].find("OUTER-BODY"));
+    EXPECT_NE(std::string::npos, recs[1].find("OUTER-BODY 7"));
+    EXPECT_EQ(std::string::npos, recs[1].find("INNER-BODY"));
+    EXPECT_NE(std::string::npos, recs[1].find("nestedLogCallKeepsOuterRecordIntact"));
 }
 
 // Regression: a worker's thread-local destructor may log after other thread-locals are gone.
 TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
 {
+    (void)drainSinkOutput();
     std::thread worker([]
     {
         thread_local LogsOnDestroy first;  // initialized before the worker's first log call
@@ -502,5 +508,7 @@ TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
         LOG_INFO("worker body");
     });
     worker.join();
-    SUCCEED();
+    const auto out = drainSinkOutput();
+    EXPECT_NE(std::string::npos, out.find("worker body"));
+    EXPECT_NE(std::string::npos, out.find("DTOR-BODY"));
 }
