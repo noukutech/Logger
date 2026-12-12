@@ -271,6 +271,16 @@ namespace logger
             inline FileOps& setMaxFileSize(const std::uintmax_t fileSize)   { m_MaxFileSize = fileSize; return *this;           }
 
             /**
+             * @brief Keep at most this many rotated (archived) log files; 0 (the default) keeps all.
+             * After each rotation the oldest archives of this log file beyond the limit are deleted.
+             * Only files named exactly like a rotation result (`<name>_<DDMMYYYY>_<HHMMSS>[_<n>]<ext>`)
+             * in the log directory are ever considered; the active log file is never deleted.
+             * @return FileOps& Reference to the current object
+             */
+            inline FileOps& setMaxArchives(const std::size_t maxArchives)   { m_MaxArchives = maxArchives; return *this;       }
+            inline std::size_t getMaxArchives() const                       { return m_MaxArchives;                            }
+
+            /**
              * @brief Get the file name
              *
              * @return std::string The file name
@@ -439,6 +449,9 @@ namespace logger
              */
             void populateFilePathObj(const StdTupple& fileDetails);
 
+            /// Delete the oldest rotated files beyond m_MaxArchives. Best effort; failures are recorded as exceptions.
+            void pruneArchives(const std::string& archivePrefix, const std::string& extension);
+
             /// Data members for file opening, closing, reading and writing
             std::string m_FileName;
             std::string m_FilePath;
@@ -446,6 +459,7 @@ namespace logger
             DataQ m_FileContent;
             std::filesystem::path m_FilePathObj;
             std::uintmax_t m_MaxFileSize;
+            std::size_t m_MaxArchives = 0;   ///< 0 = unlimited
             mutable std::mutex m_FileOpsMutex;   ///< Sole guard for file I/O and m_FileContent; RAII locks release it on every exit, including throws.
             std::mutex m_rotateMtx;              ///< Serializes existence check, size check, rotation and enqueue in writeDataTo().
     };

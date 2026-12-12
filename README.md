@@ -112,6 +112,8 @@ c++ app.cpp $(pkg-config --cflags --libs --static logger)   # one-liner needs a 
 
 File logging is chosen at build time. If `LOGGER_FILE_SIZE` is not set the maximum log file size is 1,024,000 bytes; the removed `buildNinstall.sh` defaulted to `10MB`, so pass `-DLOGGER_FILE_SIZE=10MB` to keep that rotation threshold: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
 
+Rotated files are kept forever by default, so sustained logging eventually fills the disk. Set `-DLOGGER_MAX_ARCHIVES=N` (or call `FileOps::setMaxArchives(N)`) to keep only the newest `N` rotated files; after each rotation the oldest are deleted. Only files named exactly like a rotation result of this log file (`<name>_<DDMMYYYY>_<HHMMSS>[_<n>]<extension>`) in the log directory are ever deleted, never the active file; a symlink with such a name is removed itself, never followed. Unset or `0` keeps everything. Separately, at most 1024 recorded write failures are stored in memory; further ones are counted and the count is written to `LoggingExceptionsList.txt`.
+
 On POSIX systems the log file and the exception file (`LoggingExceptionsList.txt`, in the current directory) are opened without following a symlink at the final path component, only if they are regular files, and are created with mode `0640` (subject to the umask). A planted symlink at the log path is refused instead of redirecting records into its target; if the configured log path is refused at startup the logger falls back to console output. Limits: only the final path component is checked (a symlinked parent directory is still followed, and a hard link to another file is not detected); file size for rotation is read through a symlink, so an over-threshold symlink target makes the logger rotate the symlink itself to an archive name (the target is never written). On Windows (MinGW) there is no symlink protection and the default file mode applies.
 
 **Packages** (run in the build directory after a Release build; `cpack` has no `sudo` step):
@@ -128,7 +130,7 @@ Limits: prebuilt binaries are tied to the OS, architecture and compiler/standard
 
 You can configure the logger by modifying the `Logger.hpp` file or by passing configuration options during build and installation. The logger supports various configuration options such as cconsole logging/file logging, log file name (if file logging is enabled), max log file size, msg format, and more.
 
-The options are the `LOGGER_*` CMake cache variables (`LOGGER_FILE_LOGGING`, `LOGGER_LOG_FILE_NAME`, `LOGGER_LOG_FILE_PATH`, `LOGGER_FILE_SIZE`, `LOGGER_LOG_FILE_EXTN`, `LOGGER_BUILD_TESTS`, `LOGGER_WARNINGS_AS_ERRORS`); see "Build and install with CMake" above or run `cmake -LH` in a build directory.
+The options are the `LOGGER_*` CMake cache variables (`LOGGER_FILE_LOGGING`, `LOGGER_LOG_FILE_NAME`, `LOGGER_LOG_FILE_PATH`, `LOGGER_FILE_SIZE`, `LOGGER_MAX_ARCHIVES`, `LOGGER_LOG_FILE_EXTN`, `LOGGER_BUILD_TESTS`, `LOGGER_WARNINGS_AS_ERRORS`); see "Build and install with CMake" above or run `cmake -LH` in a build directory.
 
 ## Usages
 

@@ -23,6 +23,7 @@ option(LOGGER_NATIVE_PACKAGE "Build a native .deb/.rpm (static, Release, CMAKE_I
 option(LOGGER_FILE_LOGGING "Log to a file instead of the console (compiled into the library)" OFF)
 set(LOGGER_FILE_SIZE "" CACHE STRING "Max log file size, e.g. 4096, 10MB, 1G (file logging only)")
 set(LOGGER_LOG_FILE_PATH "" CACHE STRING "Existing directory for the log file (file logging only)")
+set(LOGGER_MAX_ARCHIVES "" CACHE STRING "Keep at most this many rotated log files, oldest deleted first; unset or 0 keeps all (file logging only)")
 set(LOGGER_LOG_FILE_NAME "" CACHE STRING "Log file name; required when LOGGER_FILE_LOGGING=ON")
 set(LOGGER_LOG_FILE_EXTN "" CACHE STRING "Log file extension (file logging only)")
 

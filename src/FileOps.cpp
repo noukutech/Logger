@@ -29,7 +29,11 @@
 #include "Clock.hpp"
 #include "SafeFile.hpp"
 
+#include <algorithm>
+#include <system_error>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <memory>
 #include <functional>
 
@@ -472,6 +476,7 @@ void FileOps::writeDataTo(const std::string_view data)
                 {
                     setFileName(currentFileName);
                     createFile();
+                    pruneArchives(baseName.substr(0, baseName.size() - currentTimeStr.size()), currentFileExtension);
                 }
                 else
                 {
@@ -484,6 +489,63 @@ void FileOps::writeDataTo(const std::string_view data)
     catch(...)
     {
         try { addRaisedException(std::current_exception()); } catch (...) {}   // best effort
+    }
+}
+
+// True if `name` is `<prefix><DDMMYYYY>_<HHMMSS>[_<n>]<extension>` exactly: only such files are rotation results
+static bool isArchiveName(const std::string& name, const std::string& prefix, const std::string& extension)
+{
+    if (name.size() < prefix.size() + 15 + extension.size() || name.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    if (name.compare(name.size() - extension.size(), extension.size(), extension) != 0)
+        return false;
+    const auto body = name.substr(prefix.size(), name.size() - prefix.size() - extension.size());
+    const auto digits = [&](const std::size_t from, const std::size_t count)
+    {
+        for (std::size_t i = from; i < from + count; ++i)
+            if (i >= body.size() || body[i] < '0' || body[i] > '9')
+                return false;
+        return true;
+    };
+    if (!digits(0, 8) || body.size() < 15 || body[8] != '_' || !digits(9, 6))
+        return false;
+    if (body.size() == 15)
+        return true;
+    return body[15] == '_' && body.size() > 16 && digits(16, body.size() - 16);
+}
+
+void FileOps::pruneArchives(const std::string& archivePrefix, const std::string& extension)
+{
+    if (m_MaxArchives == 0)
+        return;
+    std::error_code ec;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> archives;
+    for (std::filesystem::directory_iterator it(m_FilePathObj.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+    {
+        const auto name = it->path().filename().string();
+        if (!isArchiveName(name, archivePrefix, extension))
+            continue;
+        std::error_code timeEc;
+        // symlink_status: a planted symlink is an entry like any other and is removed itself, never followed
+        const auto type = it->symlink_status(timeEc).type();
+        if (timeEc || (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink))
+            continue;
+        const auto when = std::filesystem::last_write_time(it->path(), timeEc);
+        archives.emplace_back(timeEc ? std::filesystem::file_time_type::min() : when, it->path());
+    }
+    if (ec || archives.size() <= m_MaxArchives)
+    {
+        if (ec)
+            addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not list " + m_FilePathObj.parent_path().string())));
+        return;
+    }
+    std::sort(archives.begin(), archives.end());   // oldest first; equal times fall back to the name
+    for (std::size_t i = 0; i < archives.size() - m_MaxArchives; ++i)
+    {
+        std::error_code rmEc;
+        std::filesystem::remove(archives[i].second, rmEc);
+        if (rmEc)
+            addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not delete " + archives[i].second.string())));
     }
 }
 

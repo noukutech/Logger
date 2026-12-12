@@ -1048,3 +1048,97 @@ TEST_F(FileOpsTests, testRotationExactFitDoesNotRotate)
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+namespace
+{
+    struct ArchiveDir
+    {
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("logger_arch_" + CommonTestDataGenerator::generateRandomText(8));
+        ArchiveDir() { std::filesystem::create_directories(dir); }
+        ~ArchiveDir() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+
+        // Rotated files of "app.log": app_<DDMMYYYY>_<HHMMSS>[_n].log
+        size_t archiveCount() const
+        {
+            size_t n = 0;
+            for (const auto& e : std::filesystem::directory_iterator(dir))
+            {
+                const auto name = e.path().filename().string();
+                if (name.rfind("app_", 0) == 0 && name.size() > 5 && std::isdigit(static_cast<unsigned char>(name[4])))
+                    ++n;
+            }
+            return n;
+        }
+    };
+
+    void writeRecords(FileOps& file, const int count)
+    {
+        for (int i = 0; i < count; ++i)
+            file.write("record_" + std::to_string(i));
+        file.flush();
+    }
+}
+
+// LOG-03: with a cap, rotation deletes the oldest archives and keeps the newest records.
+TEST(FileOpsArchiveTest, maxArchivesKeepsOnlyTheNewestAndSparesOtherFiles)
+{
+    ArchiveDir ad;
+    { std::ofstream(ad.dir / "app_notes.log") << "mine"; }
+    { std::ofstream(ad.dir / "other_01012020_000000.log") << "mine"; }
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(3);
+        writeRecords(file, 400);
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    EXPECT_EQ(3u, ad.archiveCount());
+    EXPECT_TRUE(std::filesystem::is_regular_file(ad.dir / "app.log"));
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "app_notes.log"));
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "other_01012020_000000.log"));
+    // The newest record is still on disk and the oldest is gone
+    bool newestKept = false, oldestKept = false;
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir))
+    {
+        std::ifstream in(e.path());
+        for (std::string line; std::getline(in, line);)
+        {
+            if (line == "record_399")
+                newestKept = true;
+            if (line == "record_0")
+                oldestKept = true;
+        }
+    }
+    EXPECT_TRUE(newestKept);
+    EXPECT_FALSE(oldestKept) << "the oldest archive was kept while newer ones were deleted";
+}
+
+// Default (no cap) keeps every archive: behaviour unchanged.
+TEST(FileOpsArchiveTest, noCapKeepsEveryArchive)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        EXPECT_EQ(0u, file.getMaxArchives());
+        writeRecords(file, 400);
+    }
+    EXPECT_GT(ad.archiveCount(), 3u);
+}
+
+// A symlink with an archive-style name is removed itself; its target is never touched.
+TEST(FileOpsArchiveTest, prunedSymlinkArchiveLeavesItsTarget)
+{
+    ArchiveDir ad;
+    const auto victim = ad.dir / "victim.txt";
+    { std::ofstream(victim) << "precious"; }
+    std::filesystem::last_write_time(victim, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48));
+    std::filesystem::create_symlink(victim, ad.dir / "app_01012000_000000.log");
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(2);
+        writeRecords(file, 300);
+    }
+    EXPECT_FALSE(std::filesystem::is_symlink(ad.dir / "app_01012000_000000.log"));
+    std::ifstream in(victim);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("precious", content);
+}
