@@ -1124,21 +1124,93 @@ TEST(FileOpsArchiveTest, noCapKeepsEveryArchive)
     EXPECT_GT(ad.archiveCount(), 3u);
 }
 
-// A symlink with an archive-style name is removed itself; its target is never touched.
+// A symlink with an archive-style name is removed itself; its target is never touched, and the
+// target's modification time plays no part in which real archives survive (ranking is by name).
 TEST(FileOpsArchiveTest, prunedSymlinkArchiveLeavesItsTarget)
 {
     ArchiveDir ad;
     const auto victim = ad.dir / "victim.txt";
-    { std::ofstream(victim) << "precious"; }
-    std::filesystem::last_write_time(victim, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48));
-    std::filesystem::create_symlink(victim, ad.dir / "app_01012000_000000.log");
+    { std::ofstream(victim) << "precious"; }   // newer than anything else here
+    std::error_code ec;
+    std::filesystem::create_symlink(victim, ad.dir / "app_01012000_000000.log", ec);
+    if (ec)
+        GTEST_SKIP() << "cannot create symlinks here: " << ec.message();
+    std::filesystem::create_symlink(ad.dir / "does_not_exist", ad.dir / "app_01012001_000000.log");   // dangling
     {
         FileOps file(512, "app.log", ad.dir.string());
         file.setMaxArchives(2);
         writeRecords(file, 300);
+        EXPECT_TRUE(file.getAllExceptions().empty());
     }
     EXPECT_FALSE(std::filesystem::is_symlink(ad.dir / "app_01012000_000000.log"));
+    EXPECT_FALSE(std::filesystem::is_symlink(ad.dir / "app_01012001_000000.log"));
+    EXPECT_EQ(2u, ad.archiveCount());
     std::ifstream in(victim);
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     EXPECT_EQ("precious", content);
+}
+
+// Another sink whose name merely starts like this one ("app.log.worker.log" vs "app.log") has its own archives.
+TEST(FileOpsArchiveTest, pruningDoesNotTouchAnotherSinksArchives)
+{
+    ArchiveDir ad;
+    { std::ofstream(ad.dir / "app_01012020_000000.log") << "belongs to app.log"; }
+    {
+        FileOps file(512, "app.log.worker.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 300);
+    }
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "app_01012020_000000.log"));
+    bool ownArchive = false;
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir))
+        if (e.path().filename().string().rfind("app.log.worker_", 0) == 0)
+            ownArchive = true;
+    EXPECT_TRUE(ownArchive) << "archives of app.log.worker.log should be named app.log.worker_<time>.log";
+}
+
+// Rotation order comes from the name, not from the clock: with identical mtimes, _10 is newer than _2.
+TEST(FileOpsArchiveTest, equalTimestampsStillDeleteOldestFirst)
+{
+    ArchiveDir ad;
+    const auto same = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    for (const auto* name : {"app_01012020_000000.log", "app_01012020_000000_2.log", "app_01012020_000000_10.log"})
+    {
+        { std::ofstream(ad.dir / name) << name; }
+        std::filesystem::last_write_time(ad.dir / name, same);
+    }
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(2);
+        for (int i = 0; i < 10; ++i)
+            file.write(std::string(60, 'x'));   // ~610 bytes in a 512-byte file: exactly one rotation
+        file.flush();
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    EXPECT_FALSE(std::filesystem::exists(ad.dir / "app_01012020_000000.log"));
+    EXPECT_FALSE(std::filesystem::exists(ad.dir / "app_01012020_000000_2.log"));
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "app_01012020_000000_10.log"));
+    EXPECT_EQ(2u, ad.archiveCount());
+}
+
+// Many rotations inside one second with a cap of 1: the surviving archive must be the newest one, i.e.
+// it directly precedes the active file. ("First free suffix" naming used to give a pruned plain name
+// back to a newer archive, which then sorted as the oldest and was deleted.)
+TEST(FileOpsArchiveTest, sameSecondRotationsKeepTheNewestArchive)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 400);
+    }
+    const auto firstLine = [](const std::filesystem::path& p) { std::ifstream in(p); std::string l; std::getline(in, l); return l; };
+    const auto lastLine = [](const std::filesystem::path& p) { std::ifstream in(p); std::string l, last; while (std::getline(in, l)) last = l; return last; };
+    std::filesystem::path archive;
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir))
+        if (e.path().filename() != "app.log")
+            archive = e.path();
+    ASSERT_EQ(1u, ad.archiveCount());
+    const auto number = [](const std::string& line) { return std::stoi(line.substr(line.find('_') + 1)); };
+    EXPECT_EQ(number(lastLine(archive)) + 1, number(firstLine(ad.dir / "app.log")))
+        << "the kept archive is not the one just before the active file";
 }

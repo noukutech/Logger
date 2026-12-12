@@ -35,6 +35,7 @@
 
 #include "LoggingOps.hpp"
 
+#include <atomic>
 #include <fstream>
 #include <string>
 #include <filesystem>
@@ -452,6 +453,9 @@ namespace logger
             /// Delete the oldest rotated files beyond m_MaxArchives. Best effort; failures are recorded as exceptions.
             void pruneArchives(const std::string& archivePrefix, const std::string& extension);
 
+            /// Name for the next archive of this second: the base name, or the base name with a suffix above every existing one
+            std::string nextArchiveName(const std::string& archivePrefix, const std::string& baseName, const std::string& extension) const;
+
             /// Data members for file opening, closing, reading and writing
             std::string m_FileName;
             std::string m_FilePath;
@@ -459,7 +463,7 @@ namespace logger
             DataQ m_FileContent;
             std::filesystem::path m_FilePathObj;
             std::uintmax_t m_MaxFileSize;
-            std::size_t m_MaxArchives = 0;   ///< 0 = unlimited
+            std::atomic<std::size_t> m_MaxArchives{0};   ///< 0 = unlimited; atomic because the setter may run during a rotation
             mutable std::mutex m_FileOpsMutex;   ///< Sole guard for file I/O and m_FileContent; RAII locks release it on every exit, including throws.
             std::mutex m_rotateMtx;              ///< Serializes existence check, size check, rotation and enqueue in writeDataTo().
     };

@@ -30,6 +30,8 @@
 #include "SafeFile.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -466,17 +468,16 @@ void FileOps::writeDataTo(const std::string_view data)
                 auto currentTimeStr = clock.getLocalTimeStr("%d%m%Y_%H%M%S");
                 auto currentFileName = getFileName();
                 auto currentFileExtension = getFileExtension();
-                const auto baseName = currentFileName.substr(0, currentFileName.find(currentFileExtension))
-                                     + "_" + currentTimeStr;
-                auto newFileName = baseName + currentFileExtension;
-                // Two rotations within one second must not overwrite the earlier rotated file
-                for (int suffix = 1; std::filesystem::exists(m_FilePathObj.parent_path() / newFileName); ++suffix)
-                    newFileName = baseName + "_" + std::to_string(suffix) + currentFileExtension;
+                // Strip only the trailing extension: find() would stop at the first ".log" of a name like app.log.worker.log
+                const auto stem = currentFileName.substr(0, currentFileName.size() - currentFileExtension.size());
+                const auto archivePrefix = stem + "_";
+                const auto baseName = archivePrefix + currentTimeStr;
+                auto newFileName = nextArchiveName(archivePrefix, baseName, currentFileExtension);
                 if (renameFile(newFileName))
                 {
                     setFileName(currentFileName);
                     createFile();
-                    pruneArchives(baseName.substr(0, baseName.size() - currentTimeStr.size()), currentFileExtension);
+                    pruneArchives(archivePrefix, currentFileExtension);
                 }
                 else
                 {
@@ -492,55 +493,90 @@ void FileOps::writeDataTo(const std::string_view data)
     }
 }
 
-// True if `name` is `<prefix><DDMMYYYY>_<HHMMSS>[_<n>]<extension>` exactly: only such files are rotation results
-static bool isArchiveName(const std::string& name, const std::string& prefix, const std::string& extension)
+// Rotation order of an archive name `<prefix><DDMMYYYY>_<HHMMSS>[_<n>]<extension>`: the timestamp as
+// YYYYMMDDHHMMSS, then the suffix (none = 0). nullopt if the name is not exactly such a name. Order comes
+// from the name, not the file's modification time, so it survives coarse clocks, copies and restarts.
+static std::optional<std::pair<std::uint64_t, std::uint64_t>>
+archiveOrder(const std::string& name, const std::string& prefix, const std::string& extension)
 {
     if (name.size() < prefix.size() + 15 + extension.size() || name.compare(0, prefix.size(), prefix) != 0)
-        return false;
+        return std::nullopt;
     if (name.compare(name.size() - extension.size(), extension.size(), extension) != 0)
-        return false;
+        return std::nullopt;
     const auto body = name.substr(prefix.size(), name.size() - prefix.size() - extension.size());
-    const auto digits = [&](const std::size_t from, const std::size_t count)
+    const auto allDigits = [&](const std::size_t from, const std::size_t count)
     {
+        if (from + count > body.size())
+            return false;
         for (std::size_t i = from; i < from + count; ++i)
-            if (i >= body.size() || body[i] < '0' || body[i] > '9')
+            if (body[i] < '0' || body[i] > '9')
                 return false;
         return true;
     };
-    if (!digits(0, 8) || body.size() < 15 || body[8] != '_' || !digits(9, 6))
-        return false;
-    if (body.size() == 15)
-        return true;
-    return body[15] == '_' && body.size() > 16 && digits(16, body.size() - 16);
+    if (!allDigits(0, 8) || body.size() < 15 || body[8] != '_' || !allDigits(9, 6))
+        return std::nullopt;
+    std::uint64_t suffix = 0;
+    if (body.size() > 15)
+    {
+        // `_<n>`: 1 to 9 digits
+        if (body[15] != '_' || body.size() < 17 || body.size() > 25 || !allDigits(16, body.size() - 16))
+            return std::nullopt;
+        suffix = std::stoull(body.substr(16));
+    }
+    const auto num = [&](const std::size_t from, const std::size_t count) { return std::stoull(body.substr(from, count)); };
+    const std::uint64_t stamp = num(4, 4) * 10000000000ULL + num(2, 2) * 100000000ULL + num(0, 2) * 1000000ULL + num(9, 6);
+    return std::make_pair(stamp, suffix);
+}
+
+std::string FileOps::nextArchiveName(const std::string& archivePrefix, const std::string& baseName, const std::string& extension) const
+{
+    const auto plain = baseName + extension;
+    const auto wanted = archiveOrder(plain, archivePrefix, extension);
+    if (!wanted)
+        return plain;   // not reachable for a name built from Clock's format; keep the plain name rather than throw
+    // Highest suffix already used in this second (plain name = 0). "Highest + 1" rather than "first free" keeps
+    // rotation order equal to name order even after the older archives of that second were pruned.
+    std::optional<std::uint64_t> highest;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(m_FilePathObj.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+    {
+        const auto order = archiveOrder(it->path().filename().string(), archivePrefix, extension);
+        if (order && order->first == wanted->first)
+            highest = std::max(highest.value_or(0), order->second);
+    }
+    if (!highest)
+        return plain;
+    return baseName + "_" + std::to_string(*highest + 1) + extension;
 }
 
 void FileOps::pruneArchives(const std::string& archivePrefix, const std::string& extension)
 {
-    if (m_MaxArchives == 0)
+    const std::size_t keep = m_MaxArchives;   // one snapshot for the whole pass
+    if (keep == 0)
         return;
     std::error_code ec;
-    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> archives;
+    std::vector<std::pair<std::pair<std::uint64_t, std::uint64_t>, std::filesystem::path>> archives;
     for (std::filesystem::directory_iterator it(m_FilePathObj.parent_path(), ec), end; !ec && it != end; it.increment(ec))
     {
-        const auto name = it->path().filename().string();
-        if (!isArchiveName(name, archivePrefix, extension))
+        const auto order = archiveOrder(it->path().filename().string(), archivePrefix, extension);
+        if (!order)
             continue;
-        std::error_code timeEc;
         // symlink_status: a planted symlink is an entry like any other and is removed itself, never followed
-        const auto type = it->symlink_status(timeEc).type();
-        if (timeEc || (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink))
+        std::error_code typeEc;
+        const auto type = it->symlink_status(typeEc).type();
+        if (typeEc || (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink))
             continue;
-        const auto when = std::filesystem::last_write_time(it->path(), timeEc);
-        archives.emplace_back(timeEc ? std::filesystem::file_time_type::min() : when, it->path());
+        archives.emplace_back(*order, it->path());
     }
-    if (ec || archives.size() <= m_MaxArchives)
+    if (ec)
     {
-        if (ec)
-            addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not list " + m_FilePathObj.parent_path().string())));
+        addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not list " + m_FilePathObj.parent_path().string())));
         return;
     }
-    std::sort(archives.begin(), archives.end());   // oldest first; equal times fall back to the name
-    for (std::size_t i = 0; i < archives.size() - m_MaxArchives; ++i)
+    if (archives.size() <= keep)
+        return;
+    std::sort(archives.begin(), archives.end());   // oldest first
+    for (std::size_t i = 0; i < archives.size() - keep; ++i)
     {
         std::error_code rmEc;
         std::filesystem::remove(archives[i].second, rmEc);
