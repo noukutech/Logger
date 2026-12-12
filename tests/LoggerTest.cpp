@@ -390,8 +390,6 @@ namespace
 
 TEST_F(LoggerTest, debugMacroArgumentsAreEvaluatedOnlyInDebugBuilds)
 {
-    SKIP_IF_FILE_SINK();
-    SinkCapture capture;
     dbgArgEvaluations = 0;
     LOG_DBG("value {}", countedArg());
     LOG_ENTRY_DBG("value {}", countedArg());
