@@ -442,6 +442,11 @@ void LoggingOps::collectAndPrintExceptions()
             {
                 text += constructMsg(e);
             }
+            catch(...)
+            {
+                // A non-std exception must not escape this (destructor) path, whatever the report file does
+                text += constructMsg(std::runtime_error("unknown (non-std) exception"));
+            }
         }
         // No symlink at the final component, mode 0640 (LOG-01 / NEW-2); a refused open drops the report as before
         (void)detail::writeLogFile(filePathObj, detail::OpenMode::Append, text);

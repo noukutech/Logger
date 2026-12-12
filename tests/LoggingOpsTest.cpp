@@ -23,6 +23,7 @@
 #include <csignal>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/types.h>
 #endif
 
@@ -291,20 +292,41 @@ TEST(LoggingOpsSecurityTest, newLogFileIsCreatedWithMode0640)
     EXPECT_EQ("hello\n", slurp(sd.dir / "mode.log"));
 }
 
-// A FIFO at the log path must be refused without blocking the writer.
-TEST(LoggingOpsSecurityTest, fifoAtLogPathIsRefusedWithoutHanging)
+// A FIFO at the log path must be refused without blocking. Run the open helper in a child with an
+// alarm, so a regression (e.g. losing O_NONBLOCK, which makes open(O_WRONLY) wait for a reader) fails
+// the test instead of hanging it.
+TEST(LoggingOpsSecurityTest, fifoIsRefusedByTheOpenHelperWithoutBlocking)
 {
     SecDir sd;
-    ASSERT_EQ(0, ::mkfifo((sd.dir / "pipe.log").c_str(), 0600));
-    auto done = std::async(std::launch::async, [&]
+    const auto fifo = sd.dir / "pipe.log";
+    ASSERT_EQ(0, ::mkfifo(fifo.c_str(), 0600));
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0)
     {
-        QuietFileOps file(1024 * 1024, "pipe.log", sd.dir.string());
-        file.write(std::string("data"));
+        ::alarm(5);
+        const auto r = logger::detail::writeLogFile(fifo, logger::detail::OpenMode::Append, "data");
+        ::_exit(r == logger::detail::OpenResult::OpenFailed ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(pid, ::waitpid(pid, &status, 0));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "helper blocked on or accepted a FIFO (status " << status << ")";
+}
+
+// Rotation reads the size of the symlink target. If that is over the threshold the symlink itself is
+// moved to an archive name (rename does not follow it), but the target is never written.
+TEST(LoggingOpsSecurityTest, overThresholdSymlinkTargetIsNotWrittenDuringRotation)
+{
+    SecDir sd;
+    const auto victim = sd.dir / "victim.txt";
+    { std::ofstream(victim) << std::string(4096, 'p'); }
+    std::filesystem::create_symlink(victim, sd.dir / "rot.log");
+    {
+        QuietFileOps file(1024, "rot.log", sd.dir.string());   // threshold below the target's size
+        file.write(std::string("record that must not reach the victim"));
         file.flush();
-        return !file.getAllExceptions().empty();
-    });
-    ASSERT_EQ(std::future_status::ready, done.wait_for(std::chrono::seconds(10))) << "writer blocked on a FIFO";
-    EXPECT_TRUE(done.get());
+    }
+    EXPECT_EQ(std::string(4096, 'p'), slurp(victim));
 }
 #endif
 
@@ -498,6 +520,20 @@ TEST(LoggingOpsSecurityTest, symlinkAtExceptionLogIsNotFollowed)
         sink.addRaisedException(std::make_exception_ptr(std::runtime_error("must not reach the victim")));
     }
     EXPECT_EQ("precious\n", slurp(victim));
+}
+
+// A non-std exception queued while the report file is refused must not escape the destructor.
+TEST(LoggingOpsSecurityTest, nonStdExceptionWithRefusedReportFileDoesNotTerminate)
+{
+    SecDir sd;
+    std::filesystem::create_symlink(sd.dir / "elsewhere", sd.dir / "LoggingExceptionsList.txt");
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    EXPECT_NO_THROW({
+        RecordingSink sink;
+        sink.addRaisedException(std::make_exception_ptr(42));
+    });
 }
 
 // The exception log itself is created 0640.
