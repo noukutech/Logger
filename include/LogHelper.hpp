@@ -82,13 +82,12 @@ namespace logger
             default:                   return 0;   // LOG_DEFAULT: lowest, i.e. everything
         }
     }
-    inline std::atomic<int> minLogRank{0};
 
     /// Write only records of this severity or higher (LOG_DEFAULT = everything). Thread safe.
-    inline void setLogLevel(const LOG_TYPE minimum) noexcept { minLogRank.store(logRank(minimum), std::memory_order_relaxed); }
+    inline void setLogLevel(const LOG_TYPE minimum) noexcept { Logger::minLogRankStorage().store(logRank(minimum), std::memory_order_relaxed); }
 
-    /// One relaxed atomic load; the logging macros test this before evaluating any argument.
-    inline bool isLogEnabled(const LOG_TYPE type) noexcept { return logRank(type) >= minLogRank.load(std::memory_order_relaxed); }
+    /// One call and one relaxed atomic load; the logging macros test this before evaluating any argument.
+    inline bool isLogEnabled(const LOG_TYPE type) noexcept { return logRank(type) >= Logger::minLogRankStorage().load(std::memory_order_relaxed); }
 
     /**
      * @brief The logger object for the application.
@@ -189,8 +188,23 @@ namespace logger
         // threads are just lurcking around to get
         // a hold of this beautiful lady at the same
         // point of time.
-        if (!isLogEnabled(logType))
-            return;
+        if (isLogEnabled(logType))
+            logMsgUnfiltered(fileName, funcName, marker, lineNo, tid, logType, format_str, args...);
+    }
+
+    /// logMsg without the level test, for callers that already made one decision for a multi-part record.
+    template<typename ...Args>
+    inline void logMsgUnfiltered
+    (   const std::string_view fileName,
+        const std::string_view funcName,
+        const std::string_view marker,
+        const size_t lineNo,
+        const std::thread::id& tid,
+        const LOG_TYPE& logType,
+        const std::string_view format_str,
+        Args&&... args
+    )
+    {
         // Format outside the lock; raceMtx now only orders sink pushes.
         auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, {}, format_str, args...);
         std::lock_guard<std::mutex> raceLock(raceMtx);
@@ -229,7 +243,7 @@ namespace logger
         {
             if (!isLogEnabled(LOG_TYPE::LOG_INFO))
                 return;
-            logMsg( fileName,
+            logMsgUnfiltered( fileName,
                     funcName,
                     FORWARD_ANGLES,
                     lineNo,

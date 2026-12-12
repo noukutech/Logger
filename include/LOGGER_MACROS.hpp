@@ -50,7 +50,7 @@ namespace logger
     #define LOG_LIST(LIST_OR_VEC_OF_STRINGS, fmt_str, ...)                                                          \
     do                                                                                                               \
     {                                                                                                                 \
-        if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_list(__FILE__, __PRETTY_FUNCTION__, __LINE__, LIST_OR_VEC_OF_STRINGS, #fmt_str __VA_OPT__(,) __VA_ARGS__); \
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_list(__FILE__, __PRETTY_FUNCTION__, __LINE__, LIST_OR_VEC_OF_STRINGS, #fmt_str __VA_OPT__(,) __VA_ARGS__); \
     } while (0)                                                                                                         \
 
     /**
@@ -63,7 +63,7 @@ namespace logger
     #define LOG_ENTRY(fmt_str, ...)                                                                \
     do                                                                                              \
     {                                                                                                \
-        if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, false, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, false, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
     } while (0)                                                                                        \
 
     /**
@@ -76,7 +76,7 @@ namespace logger
     #define LOG_EXIT(fmt_str, ...)                                                                \
     do                                                                                             \
     {                                                                                               \
-        if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, false, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, false, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
     } while (0)                                                                                       \
 
 // Debug-only macros: in a build without DEBUG the call sits in a dead `if (false)`, so the arguments
@@ -97,7 +97,7 @@ namespace logger
 #define LOG_ENTRY_DBG(fmt_str, ...)                                                               \
     do                                                                                             \
     {                                                                                               \
-        LOGGER_DBG_ONLY(if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__));\
+        LOGGER_DBG_ONLY(if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__));\
     } while (0)                                                                                       \
 
     /**
@@ -110,7 +110,7 @@ namespace logger
 #define LOG_EXIT_DBG(fmt_str, ...)                                                                \
     do                                                                                             \
     {                                                                                               \
-        LOGGER_DBG_ONLY(if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__)); \
+        LOGGER_DBG_ONLY(if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__)); \
     } while (0)                                                                                       \
 
     /**
@@ -123,7 +123,7 @@ namespace logger
     #define LOG_INFO(fmt_str, ...)                                                        \
     do                                                                                     \
     {                                                                                       \
-        if (isLogEnabled(LOG_TYPE::LOG_INFO)) log_info(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__);\
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_INFO)) log_info(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__);\
     } while (0)                                                                               \
 
     /**
@@ -136,7 +136,7 @@ namespace logger
     #define LOG_IMP(fmt_str, ...)                                                         \
     do                                                                                     \
     {                                                                                       \
-        if (isLogEnabled(LOG_TYPE::LOG_IMP)) log_imp(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__); \
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_IMP)) log_imp(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__); \
     } while (0)                                                                               \
 
     /**
@@ -149,7 +149,7 @@ namespace logger
     #define LOG_WARN(fmt_str, ...)                                                        \
     do                                                                                     \
     {                                                                                       \
-        if (isLogEnabled(LOG_TYPE::LOG_WARN)) log_warn(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__);\
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_WARN)) log_warn(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__);\
     } while (0)                                                                               \
 
     /**
@@ -162,7 +162,7 @@ namespace logger
     #define LOG_ERR(fmt_str, ...)                                                         \
     do                                                                                     \
     {                                                                                       \
-        if (isLogEnabled(LOG_TYPE::LOG_ERR)) log_err(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__); \
+        if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_ERR)) log_err(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__); \
     } while (0)                                                                               \
 
     /**
@@ -184,7 +184,7 @@ namespace logger
     #define LOG_DBG(fmt_str, ...)                                                         \
     do                                                                                     \
     {                                                                                       \
-        LOGGER_DBG_ONLY(if (isLogEnabled(LOG_TYPE::LOG_DBG)) log_dbg(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__)); \
+        LOGGER_DBG_ONLY(if (::logger::isLogEnabled(::logger::LOG_TYPE::LOG_DBG)) log_dbg(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__)); \
     } while (0)                                                                               \
 
     /**

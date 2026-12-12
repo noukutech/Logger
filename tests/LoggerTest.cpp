@@ -422,6 +422,65 @@ TEST_F(LoggerTest, levelFilterSkipsArgumentEvaluationBelowTheMinimum)
     EXPECT_EQ((A{0, 0, 0, 0}), evaluationsAt(LOG_TYPE::LOG_FATAL));
 }
 
+// The remaining macros: nothing is evaluated at ERR; at the default level each argument is evaluated
+// once (the _DBG variants only in a DEBUG build).
+namespace
+{
+    std::vector<int> otherMacroEvaluations()
+    {
+        // order: LOG_DBG, LOG_ENTRY, LOG_EXIT, LOG_ENTRY_DBG, LOG_EXIT_DBG, LOG_LIST (list expression), LOG_LIST (format argument)
+        std::vector<int> out;
+        const auto one = [&](auto&& call) { levelArgEvaluations = 0; call(); out.push_back(levelArgEvaluations); };
+        const auto list = [] { ++levelArgEvaluations; return std::vector<std::string>{"l"}; };
+        one([] { LOG_DBG("v {}", levelArg()); });
+        one([] { LOG_ENTRY("v {}", levelArg()); });
+        one([] { LOG_EXIT("v {}", levelArg()); });
+        one([] { LOG_ENTRY_DBG("v {}", levelArg()); });
+        one([] { LOG_EXIT_DBG("v {}", levelArg()); });
+        one([&] { LOG_LIST(list(), "h"); });
+        one([] { LOG_LIST(std::vector<std::string>{"l"}, "h {}", levelArg()); });
+        return out;
+    }
+}
+
+TEST_F(LoggerTest, levelFilterSkipsEvaluationInEveryOtherMacro)
+{
+#if defined (DEBUG) || (__DEBUG__)
+    constexpr int dbg = 1;
+#else
+    constexpr int dbg = 0;
+#endif
+    {
+        LevelGuard guard(LOG_TYPE::LOG_DEFAULT);
+        EXPECT_EQ((std::vector<int>{dbg, 1, 1, dbg, dbg, 1, 1}), otherMacroEvaluations());
+    }
+    LevelGuard guard(LOG_TYPE::LOG_ERR);
+    EXPECT_EQ((std::vector<int>{0, 0, 0, 0, 0, 0, 0}), otherMacroEvaluations());
+}
+
+// A list whose header passes the filter must not lose it to a concurrent threshold change: header and
+// items share one decision. Drive it with a flipping threshold and check every item has its header.
+TEST_F(LoggerTest, filteredListNeverLeavesItemsWithoutTheirHeader)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    std::atomic<bool> stop{false};
+    std::thread flipper([&] { while (!stop) { setLogLevel(LOG_TYPE::LOG_ERR); setLogLevel(LOG_TYPE::LOG_DEFAULT); } });
+    for (int i = 0; i < 300; ++i)
+        LOG_LIST(std::vector<std::string>{"flip-item-" + std::to_string(i)}, "flip-header-{}", i);
+    stop = true;
+    flipper.join();
+    setLogLevel(LOG_TYPE::LOG_DEFAULT);
+    const auto out = drainSinkOutput();
+    for (int i = 0; i < 300; ++i)
+    {
+        const bool item = out.find("flip-item-" + std::to_string(i) + "\n") != std::string::npos
+                       || out.find("flip-item-" + std::to_string(i) + "\r") != std::string::npos;
+        const bool header = out.find("flip-header-" + std::to_string(i) + "\n") != std::string::npos;
+        EXPECT_EQ(item, header) << "list " << i << ": item and header disagree";
+    }
+}
+
 TEST_F(LoggerTest, levelFilterNeverFiltersFatalAndAssert)
 {
     LevelGuard guard(LOG_TYPE::LOG_FATAL);
