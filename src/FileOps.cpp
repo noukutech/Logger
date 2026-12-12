@@ -28,8 +28,15 @@
 #include "FileOps.hpp"
 #include "Clock.hpp"
 #include "SafeFile.hpp"
+#include "ArchiveDir.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <system_error>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <memory>
 #include <functional>
 
@@ -462,16 +469,40 @@ void FileOps::writeDataTo(const std::string_view data)
                 auto currentTimeStr = clock.getLocalTimeStr("%d%m%Y_%H%M%S");
                 auto currentFileName = getFileName();
                 auto currentFileExtension = getFileExtension();
-                const auto baseName = currentFileName.substr(0, currentFileName.find(currentFileExtension))
-                                     + "_" + currentTimeStr;
-                auto newFileName = baseName + currentFileExtension;
-                // Two rotations within one second must not overwrite the earlier rotated file
-                for (int suffix = 1; std::filesystem::exists(m_FilePathObj.parent_path() / newFileName); ++suffix)
-                    newFileName = baseName + "_" + std::to_string(suffix) + currentFileExtension;
-                if (renameFile(newFileName))
+                // Strip only the trailing extension: find() would stop at the first ".log" of a name like app.log.worker.log
+                const auto stem = currentFileName.substr(0, currentFileName.size() - currentFileExtension.size());
+                const auto archivePrefix = stem + "_";
+                const auto baseName = archivePrefix + currentTimeStr;
+                // With a retention cap the archives live in their own directory (<log file name>.archive next to the
+                // log), opened once without following symlinks and used for every later step, so pruning can never
+                // reach another sink's files or follow a swapped path. Uncapped keeps them beside the log as before.
+                const std::size_t keep = m_MaxArchives;   // one snapshot for this rotation
+                const auto logDir = m_FilePathObj.parent_path();
+                std::optional<detail::ArchiveDir> archives;
+                if (keep > 0)
+                {
+                    std::string openError;
+                    archives = detail::ArchiveDir::openPinned(logDir / (currentFileName + ".archive"), openError);
+                    if (!archives)
+                        throw std::runtime_error(openError);
+                }
+                else
+                {
+                    archives.emplace(logDir);
+                }
+                const auto newFileName = detail::nextArchiveName(*archives, archivePrefix, baseName, currentFileExtension, keep > 0);
+                bool moved = false;
+                if (fileExists() && newFileName != m_FileName)
+                {
+                    std::scoped_lock<std::mutex> fileLock(m_FileOpsMutex);
+                    moved = archives->moveIn(m_FilePathObj, newFileName);
+                }
+                if (moved)
                 {
                     setFileName(currentFileName);
                     createFile();
+                    for (const auto& problem : detail::pruneArchives(*archives, keep, archivePrefix, currentFileExtension))
+                        addRaisedException(std::make_exception_ptr(std::runtime_error(problem)));
                 }
                 else
                 {

@@ -128,8 +128,8 @@ TEST(LoggingOpsShutdownTest, shutdownCompletesUnderLoadAndAccountsForEveryRecord
     size_t total = 0;
     for (const auto a : attempts)
         total += a;
-    // Every write was either written by the watcher or reported as rejected; none silently lost
-    EXPECT_EQ(total, sink.written.load() + sink.getAllExceptions().size());
+    // Every write was either written by the watcher or reported as rejected (stored, or counted once the cap is hit); none silently lost
+    EXPECT_EQ(total, sink.written.load() + sink.getAllExceptions().size() + sink.getDroppedExceptionCount());
     EXPECT_GT(sink.written.load(), 0u);
 }
 
@@ -543,6 +543,27 @@ TEST(LoggingOpsSecurityTest, nonStdExceptionWithRefusedReportFileDoesNotTerminat
         RecordingSink sink;
         sink.addRaisedException(std::make_exception_ptr(42));
     });
+}
+
+// P6: stored exceptions are capped; the overflow is counted and reported, not stored.
+TEST(LoggingOpsSecurityTest, storedExceptionsAreCappedAndOverflowIsReported)
+{
+    SecDir sd;
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    constexpr std::size_t extra = 476;
+    {
+        RecordingSink sink;
+        for (std::size_t i = 0; i < LoggingOps::maxStoredExceptions + extra; ++i)
+            sink.addRaisedException(std::make_exception_ptr(std::runtime_error("e" + std::to_string(i))));
+        EXPECT_EQ(LoggingOps::maxStoredExceptions, sink.getAllExceptions().size());
+        EXPECT_EQ(extra, sink.getDroppedExceptionCount());
+    }
+    const auto report = slurp(sd.dir / "LoggingExceptionsList.txt");
+    EXPECT_NE(std::string::npos, report.find("e0\n"));                                  // the first ones are kept
+    EXPECT_EQ(std::string::npos, report.find("e" + std::to_string(LoggingOps::maxStoredExceptions) + "\n"));   // the overflow is not
+    EXPECT_NE(std::string::npos, report.find(std::to_string(extra) + " further exceptions were not stored"));
 }
 
 // The exception log itself is created 0640.

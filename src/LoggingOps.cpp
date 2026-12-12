@@ -452,6 +452,9 @@ void LoggingOps::collectAndPrintExceptions()
                 text += constructMsg(std::runtime_error("unknown (non-std) exception"));
             }
         }
+        if (m_excpDropped > 0)
+            text += constructMsg(std::runtime_error(std::to_string(m_excpDropped) + " further exceptions were not stored (limit "
+                                                    + std::to_string(maxStoredExceptions) + ")"));
         // No symlink at the final component, mode 0640 (LOG-01 / NEW-2); a refused open drops the report as before
         (void)detail::writeLogFile(filePathObj, detail::OpenMode::Append, text);
         fileLock.unlock();
