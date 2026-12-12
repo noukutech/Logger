@@ -48,7 +48,7 @@ class LoggerTest : public CommonTestDataGenerator
             const std::string_view marker,
             const std::string_view logMsg = "") noexcept
         {
-            auto& logStream = loggerObj.getLogStream();
+            auto& logStream = threadLogger().getLogStream();
             std::ostringstream oss;
             oss << std::this_thread::get_id();
             EXPECT_TRUE(logStream.str().find(oss.str()) != std::string::npos)
