@@ -72,15 +72,10 @@ namespace logger
     inline Logger loggerObj("%Y%m%d_%H%M%S");
 
     /**
-     * @brief Per-thread formatter. Records are built here, outside raceMtx, so a slow
-     * sink or a contended lock never delays another thread's formatting.
-     * Function-local thread_local in an inline function: one instance per thread program-wide.
+     * @brief Optional observer called with each formatted record by logMsg(), before it is
+     * enqueued, on the logging thread. Null by default. Set it before logging starts; it is not synchronized.
      */
-    inline Logger& threadLogger()
-    {
-        thread_local Logger tl("%Y%m%d_%H%M%S");
-        return tl;
-    }
+    inline void (*recordTap)(const std::string&) = nullptr;
 
     /**
      * @brief The stream object for logging operations.
@@ -123,8 +118,10 @@ namespace logger
      * when used in multiple translation units.
      */
     /**
-     * @brief Format a record with the calling thread's logger and return it, without enqueuing it.
-     * Takes no lock: the logger and its assertion condition are thread-local.
+     * @brief Format a record and return it, without enqueuing it.
+     * Takes no lock: each call formats on its own Logger, so records built concurrently, by a
+     * nested log call from a custom formatter, or during exit cannot share or outlive formatting state.
+     * @param [in] assertCond condition text for an assertion record; empty otherwise.
      */
     template<typename ...Args>
     inline std::string formatRecord
@@ -134,11 +131,14 @@ namespace logger
         const size_t lineNo,
         const std::thread::id& tid,
         const LOG_TYPE& logType,
+        const std::string_view assertCond,
         const std::string_view format_str,
         Args&&... args
     )
     {
-        auto& tl = threadLogger();
+        Logger tl("%Y%m%d_%H%M%S");
+        if (!assertCond.empty())
+            tl.setAssertCondition(std::string(assertCond));
         tl.setFileName(std::string(fileName))
                 .setFunctionName(std::string(funcName))
                 .setLineNo(lineNo)
@@ -167,7 +167,9 @@ namespace logger
         // a hold of this beautiful lady at the same
         // point of time.
         // Format outside the lock; raceMtx now only orders sink pushes.
-        auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, format_str, args...);
+        auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, {}, format_str, args...);
+        if (recordTap)
+            recordTap(record);
         std::lock_guard<std::mutex> raceLock(raceMtx);
         loggingOps << record;
     }
@@ -569,14 +571,13 @@ namespace logger
         // Termination must happen even if logging itself fails
         try
         {
-            // Condition is set on this thread's logger, so no other thread can clear or take it
-            threadLogger().setAssertCondition(std::string(cond));
             std::string record = formatRecord(fileName,
                                               funcName,
                                               FORWARD_ANGLE,
                                               lineNo,
                                               std::this_thread::get_id(),
                                               LOG_TYPE::LOG_ASSERT,
+                                              cond,
                                               format_str,
                                               args...);
             // No lock held: atexit handlers may log, and abort/exit skip destructors so persist now
@@ -626,6 +627,7 @@ namespace logger
                                               lineNo,
                                               std::this_thread::get_id(),
                                               LOG_TYPE::LOG_FATAL,
+                                              {},
                                               format_str,
                                               args...);
             // abort skips destructors; without this a file sink loses the fatal record

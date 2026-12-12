@@ -15,6 +15,37 @@
 
 using namespace logger;
 
+// Last record formatted by logMsg() on this thread, captured through logger::recordTap.
+static std::string& lastRecord()
+{
+    static thread_local std::string* rec = new std::string;  // leaked on purpose: must outlive thread-local destructors that log
+    return *rec;
+}
+static std::vector<std::string>& allRecords()
+{
+    static thread_local std::vector<std::string>* recs = new std::vector<std::string>;  // leaked on purpose, see lastRecord()
+    return *recs;
+}
+static const bool recordTapInstalled =
+    (logger::recordTap = [](const std::string& r) { lastRecord() = r; allRecords().push_back(r); }, true);
+
+// A formatter that logs while it is being formatted (nested log call on the same thread).
+struct NestedLogger { int v; };
+template <> struct std::formatter<NestedLogger> : std::formatter<int>
+{
+    auto format(const NestedLogger& n, std::format_context& ctx) const
+    {
+        LOG_INFO("INNER-BODY {}", n.v);
+        return std::formatter<int>::format(n.v, ctx);
+    }
+};
+
+// Logs from its destructor; used to check logging during thread-local teardown.
+struct LogsOnDestroy
+{
+    ~LogsOnDestroy() { LOG_INFO("DTOR-BODY"); }
+};
+
 class LoggerTest : public CommonTestDataGenerator
 {
     public:
@@ -48,11 +79,11 @@ class LoggerTest : public CommonTestDataGenerator
             const std::string_view marker,
             const std::string_view logMsg = "") noexcept
         {
-            auto& logStream = threadLogger().getLogStream();
+            const std::string& logStream = lastRecord();
             std::ostringstream oss;
             oss << std::this_thread::get_id();
-            EXPECT_TRUE(logStream.str().find(oss.str()) != std::string::npos)
-                << "oss.str() = " << oss.str() << ", " << "logStream.str() = " << logStream.str();
+            EXPECT_TRUE(logStream.find(oss.str()) != std::string::npos)
+                << "oss.str() = " << oss.str() << ", " << "logStream = " << logStream;
             std::string fileName = __FILE__;
             //Remove the parent directory name from the file name (if any)
             auto dirPos = fileName.rfind(FORWARD_SLASH);
@@ -62,23 +93,23 @@ class LoggerTest : public CommonTestDataGenerator
             }
             std::ostringstream().swap(oss);
             oss << fileName;
-            EXPECT_TRUE(logStream.str().find(oss.str()) != std::string::npos)
-                << "oss.str() = " << oss.str() << ", " << "logStream.str() = " << logStream.str();
+            EXPECT_TRUE(logStream.find(oss.str()) != std::string::npos)
+                << "oss.str() = " << oss.str() << ", " << "logStream = " << logStream;
 
-            EXPECT_TRUE(logStream.str().find(Logger::covertLogTypeEnumToString(expLogType)) != std::string::npos);
+            EXPECT_TRUE(logStream.find(Logger::covertLogTypeEnumToString(expLogType)) != std::string::npos);
             ASSERT_TRUE(std::string::npos != prettyFuncName.find(":"));
             auto className = prettyFuncName.substr(0, prettyFuncName.find_first_of(":"));
             className = className.substr(className.rfind(" ") + 1);
             auto funcNameWithoutClassName = prettyFuncName.substr(prettyFuncName.find_last_of(":") + 1);
             funcNameWithoutClassName = funcNameWithoutClassName.substr(0, funcNameWithoutClassName.find_first_of("("));
 
-            EXPECT_TRUE(logStream.str().find(className) != std::string::npos) << "className = " << className << std::endl;
-            EXPECT_TRUE(logStream.str().find(funcNameWithoutClassName) != std::string::npos) << "funcNameWithoutClassName = " << funcNameWithoutClassName;
-            EXPECT_TRUE(logStream.str().find(marker) != std::string::npos);
+            EXPECT_TRUE(logStream.find(className) != std::string::npos) << "className = " << className << std::endl;
+            EXPECT_TRUE(logStream.find(funcNameWithoutClassName) != std::string::npos) << "funcNameWithoutClassName = " << funcNameWithoutClassName;
+            EXPECT_TRUE(logStream.find(marker) != std::string::npos);
 
             if (!logMsg.empty())
             {
-                EXPECT_TRUE(logStream.str().find(logMsg) != std::string::npos);
+                EXPECT_TRUE(logStream.find(logMsg) != std::string::npos);
             }
         }
         static int* funcReturningPointer(const int val1, const int val2) noexcept
@@ -444,4 +475,32 @@ TEST(LoggerConversionTest, malformedQuotedFormatKeptVerbatim)
     const auto out = logger.getLogStream().str();
     EXPECT_NE(std::string::npos, out.find(R"({"event": {})")) << out;
     EXPECT_NE(std::string::npos, out.find("[format error:")) << out;
+}
+
+
+// Regression: formatting state was shared, so a nested log call from a custom formatter
+// overwrote the outer record's prefix and body.
+TEST_F(LoggerTest, nestedLogCallKeepsOuterRecordIntact)
+{
+    allRecords().clear();
+    LOG_INFO("OUTER-BODY {}", NestedLogger{7});
+    ASSERT_EQ(2u, allRecords().size());
+    EXPECT_NE(std::string::npos, allRecords()[0].find("INNER-BODY 7"));
+    EXPECT_EQ(std::string::npos, allRecords()[0].find("OUTER-BODY"));
+    EXPECT_NE(std::string::npos, allRecords()[1].find("OUTER-BODY 7"));
+    EXPECT_EQ(std::string::npos, allRecords()[1].find("INNER-BODY"));
+    EXPECT_NE(std::string::npos, allRecords()[1].find("nestedLogCallKeepsOuterRecordIntact"));
+}
+
+// Regression: a worker's thread-local destructor may log after other thread-locals are gone.
+TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
+{
+    std::thread worker([]
+    {
+        thread_local LogsOnDestroy first;  // initialized before the worker's first log call
+        (void)first;
+        LOG_INFO("worker body");
+    });
+    worker.join();
+    SUCCEED();
 }
