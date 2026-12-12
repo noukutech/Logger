@@ -34,6 +34,10 @@
 
 #include "FileOps.hpp"
 #include "CommonFunc.hpp"
+#include "../src/ArchiveDir.hpp"   // internal helper under test
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <bitset>
 #ifndef _WIN32
@@ -1073,7 +1077,7 @@ namespace
             return n;
         }
         size_t archiveCount() const { return archivesIn(dir); }                      // uncapped layout: beside the log
-        std::filesystem::path archiveDir() const { return dir / "app.archive"; }    // capped layout
+        std::filesystem::path archiveDir() const { return dir / "app.log.archive"; }    // capped layout
         size_t cappedArchiveCount() const { return archivesIn(archiveDir()); }
     };
 
@@ -1091,7 +1095,7 @@ namespace
     }
 }
 
-// LOG-03: with a cap, rotation moves archives into <name>.archive and deletes the oldest beyond the cap.
+// LOG-03: with a cap, rotation moves archives into <file name>.archive and deletes the oldest beyond the cap.
 TEST(FileOpsArchiveTest, maxArchivesKeepsOnlyTheNewestInTheArchiveDirectory)
 {
     ArchiveDir ad;
@@ -1166,11 +1170,84 @@ TEST(FileOpsArchiveTest, similarlyNamedSinksKeepSeparateArchiveDirectories)
     }
     EXPECT_EQ(1u, ad.cappedArchiveCount());
     size_t workerArchives = 0;
-    for (const auto& e : std::filesystem::directory_iterator(ad.dir / "app.log.worker.archive"))
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir / "app.log.worker.log.archive"))
         if (e.path().filename().string().rfind("app.log.worker_", 0) == 0)
             ++workerArchives;
     EXPECT_EQ(1u, workerArchives);
 }
+
+// Same stem, different extension: each sink has its own archive directory (named after the full file name).
+TEST(FileOpsArchiveTest, sameStemDifferentExtensionKeepsSeparateArchiveDirectories)
+{
+    ArchiveDir ad;
+    {
+        FileOps log(512, "app.log", ad.dir.string());
+        FileOps txt(512, "app.txt", ad.dir.string());
+        log.setMaxArchives(1);
+        txt.setMaxArchives(1);
+        writeRecords(log, 300);
+        writeRecords(txt, 300);
+    }
+    EXPECT_EQ(1u, ad.archivesIn(ad.dir / "app.log.archive"));
+    EXPECT_EQ(1u, ad.archivesIn(ad.dir / "app.txt.archive"));
+}
+
+#ifndef _WIN32
+// An archive directory that others can write to is refused, and one we create is private.
+TEST(FileOpsArchiveTest, archiveDirectoryIsPrivateAndAWorldWritableOneIsRefused)
+{
+    ArchiveDir ad;
+    struct UmaskGuard { mode_t old = ::umask(0); ~UmaskGuard() { ::umask(old); } } umaskGuard;   // the mode below is then exactly what the library asked for
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 100);
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    struct stat st{};
+    ASSERT_EQ(0, ::stat(ad.archiveDir().c_str(), &st));
+    EXPECT_EQ(0u, st.st_mode & (S_IWGRP | S_IWOTH)) << "the archive directory is writable by group or others";
+
+    ::chmod(ad.archiveDir().c_str(), 0777);
+    const auto before = ad.cappedArchiveCount();
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 100);
+        EXPECT_FALSE(file.getAllExceptions().empty());
+    }
+    EXPECT_EQ(before, ad.cappedArchiveCount()) << "rotation used a world-writable archive directory";
+}
+
+// Once the directory is open, replacing its path with a symlink must not redirect listing, moving or
+// deleting: everything goes through the descriptor taken at open time.
+TEST(FileOpsArchiveTest, pinnedArchiveDirectoryIgnoresASwappedPath)
+{
+    ArchiveDir ad;
+    const auto outside = ad.dir / "outside";
+    std::filesystem::create_directories(outside);
+    { std::ofstream(outside / "app_01012000_000000.log") << "must survive"; }
+    std::filesystem::create_directories(ad.archiveDir());
+    { std::ofstream(ad.archiveDir() / "app_01012000_000000.log") << "old"; }
+    { std::ofstream(ad.archiveDir() / "app_01012001_000000.log") << "newer"; }
+
+    std::string error;
+    auto handle = logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error);
+    ASSERT_TRUE(handle.has_value()) << error;
+
+    // After the open: move the real directory away and put a symlink to "outside" in its place
+    std::filesystem::rename(ad.archiveDir(), ad.dir / "moved");
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(outside, ad.archiveDir(), ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    const auto problems = logger::detail::pruneArchives(*handle, 1, "app_", ".log");
+    EXPECT_TRUE(problems.empty());
+    EXPECT_EQ("must survive", slurpFile(outside / "app_01012000_000000.log")) << "pruning followed the swapped path";
+    EXPECT_FALSE(std::filesystem::exists(ad.dir / "moved" / "app_01012000_000000.log")) << "the oldest archive was not pruned through the handle";
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "moved" / "app_01012001_000000.log"));
+}
+#endif
 
 // A symlink with an archive-style name inside the archive directory is removed itself; its target is never
 // touched, and the target's modification time plays no part in which real archives survive (ranking is by name).

@@ -28,6 +28,7 @@
 #include "FileOps.hpp"
 #include "Clock.hpp"
 #include "SafeFile.hpp"
+#include "ArchiveDir.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -472,25 +473,36 @@ void FileOps::writeDataTo(const std::string_view data)
                 const auto stem = currentFileName.substr(0, currentFileName.size() - currentFileExtension.size());
                 const auto archivePrefix = stem + "_";
                 const auto baseName = archivePrefix + currentTimeStr;
-                // With a retention cap the archives live in their own directory (<name>.archive next to the log),
-                // so pruning can never reach another sink's files; uncapped keeps them beside the log as before.
+                // With a retention cap the archives live in their own directory (<log file name>.archive next to the
+                // log), opened once without following symlinks and used for every later step, so pruning can never
+                // reach another sink's files or follow a swapped path. Uncapped keeps them beside the log as before.
                 const std::size_t keep = m_MaxArchives;   // one snapshot for this rotation
                 const auto logDir = m_FilePathObj.parent_path();
-                const auto archiveDir = keep > 0 ? logDir / (stem + ".archive") : logDir;
+                std::optional<detail::ArchiveDir> archives;
                 if (keep > 0)
                 {
-                    std::error_code dirEc;
-                    std::filesystem::create_directory(archiveDir, dirEc);
-                    // Must be a real directory: a planted symlink or file of that name is refused
-                    if (std::filesystem::symlink_status(archiveDir, dirEc).type() != std::filesystem::file_type::directory)
-                        throw std::runtime_error("Archive directory is missing or not a directory: " + archiveDir.string());
+                    std::string openError;
+                    archives = detail::ArchiveDir::openPinned(logDir / (currentFileName + ".archive"), openError);
+                    if (!archives)
+                        throw std::runtime_error(openError);
                 }
-                auto newFileName = nextArchiveName(archiveDir, archivePrefix, baseName, currentFileExtension);
-                if (renameFile(keep > 0 ? (std::filesystem::path(stem + ".archive") / newFileName).string() : newFileName))
+                else
+                {
+                    archives.emplace(logDir);
+                }
+                const auto newFileName = detail::nextArchiveName(*archives, archivePrefix, baseName, currentFileExtension, keep > 0);
+                bool moved = false;
+                if (fileExists() && newFileName != m_FileName)
+                {
+                    std::scoped_lock<std::mutex> fileLock(m_FileOpsMutex);
+                    moved = archives->moveIn(m_FilePathObj, newFileName);
+                }
+                if (moved)
                 {
                     setFileName(currentFileName);
                     createFile();
-                    pruneArchives(keep, archiveDir, archivePrefix, currentFileExtension);
+                    for (const auto& problem : detail::pruneArchives(*archives, keep, archivePrefix, currentFileExtension))
+                        addRaisedException(std::make_exception_ptr(std::runtime_error(problem)));
                 }
                 else
                 {
@@ -503,114 +515,6 @@ void FileOps::writeDataTo(const std::string_view data)
     catch(...)
     {
         try { addRaisedException(std::current_exception()); } catch (...) {}   // best effort
-    }
-}
-
-// Rotation order of an archive name `<prefix><DDMMYYYY>_<HHMMSS>[_<n>]<extension>`: the timestamp as
-// YYYYMMDDHHMMSS, then the suffix (none = 0). nullopt if the name is not exactly such a name. Order comes
-// from the name, not the file's modification time, so it survives coarse clocks, copies and restarts.
-static std::optional<std::pair<std::uint64_t, std::uint64_t>>
-archiveOrder(const std::string& name, const std::string& prefix, const std::string& extension)
-{
-    if (name.size() < prefix.size() + 15 + extension.size() || name.compare(0, prefix.size(), prefix) != 0)
-        return std::nullopt;
-    if (name.compare(name.size() - extension.size(), extension.size(), extension) != 0)
-        return std::nullopt;
-    const auto body = name.substr(prefix.size(), name.size() - prefix.size() - extension.size());
-    const auto allDigits = [&](const std::size_t from, const std::size_t count)
-    {
-        if (from + count > body.size())
-            return false;
-        for (std::size_t i = from; i < from + count; ++i)
-            if (body[i] < '0' || body[i] > '9')
-                return false;
-        return true;
-    };
-    if (!allDigits(0, 8) || body.size() < 15 || body[8] != '_' || !allDigits(9, 6))
-        return std::nullopt;
-    std::uint64_t suffix = 0;
-    if (body.size() > 15)
-    {
-        // `_<n>`: 1 to 18 digits (fits uint64_t; nextArchiveName refuses to go past that)
-        if (body[15] != '_' || body.size() < 17 || body.size() > 34 || !allDigits(16, body.size() - 16))
-            return std::nullopt;
-        suffix = std::stoull(body.substr(16));
-    }
-    const auto num = [&](const std::size_t from, const std::size_t count) { return std::stoull(body.substr(from, count)); };
-    const std::uint64_t stamp = num(4, 4) * 10000000000ULL + num(2, 2) * 100000000ULL + num(0, 2) * 1000000ULL + num(9, 6);
-    return std::make_pair(stamp, suffix);
-}
-
-std::string FileOps::nextArchiveName(const std::filesystem::path& archiveDir, const std::string& archivePrefix, const std::string& baseName, const std::string& extension) const
-{
-    const auto plain = baseName + extension;
-    const auto wanted = archiveOrder(plain, archivePrefix, extension);
-    if (!wanted)
-        return plain;   // not reachable for a name built from Clock's format; keep the plain name rather than throw
-    // Highest suffix already used in this second (plain name = 0). "Highest + 1" rather than "first free" keeps
-    // rotation order equal to name order even after the older archives of that second were pruned.
-    std::optional<std::uint64_t> highest;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(archiveDir, ec), end; !ec && it != end; it.increment(ec))
-    {
-        const auto order = archiveOrder(it->path().filename().string(), archivePrefix, extension);
-        if (order && order->first == wanted->first)
-            highest = std::max(highest.value_or(0), order->second);
-    }
-    std::string chosen = plain;
-    if (ec)
-    {
-        // The directory cannot be listed (e.g. write+search but no read permission): probe candidate names
-        // directly, first free one wins, as before pruning existed. Pruning cannot list either, so order
-        // does not matter here, and no existing archive can be replaced.
-        for (std::uint64_t n = 1; std::filesystem::exists(std::filesystem::symlink_status(archiveDir / chosen, ec)); ++n)
-            chosen = baseName + "_" + std::to_string(n) + extension;
-        return chosen;
-    }
-    if (highest)
-    {
-        if (*highest >= 999999999999999999ULL)
-            throw std::runtime_error("Archive suffix limit reached for " + plain);
-        chosen = baseName + "_" + std::to_string(*highest + 1) + extension;
-    }
-    if (std::filesystem::exists(std::filesystem::symlink_status(archiveDir / chosen, ec)))
-        throw std::runtime_error("Rotated file name already exists: " + chosen);
-    return chosen;
-}
-
-void FileOps::pruneArchives(const std::size_t keep, const std::filesystem::path& archiveDir,
-                            const std::string& archivePrefix, const std::string& extension)
-{
-    if (keep == 0)
-        return;
-    std::error_code ec;
-    std::vector<std::pair<std::pair<std::uint64_t, std::uint64_t>, std::filesystem::path>> archives;
-    for (std::filesystem::directory_iterator it(archiveDir, ec), end; !ec && it != end; it.increment(ec))
-    {
-        const auto order = archiveOrder(it->path().filename().string(), archivePrefix, extension);
-        if (!order)
-            continue;
-        // symlink_status: a planted symlink is an entry like any other and is removed itself, never followed
-        std::error_code typeEc;
-        const auto type = it->symlink_status(typeEc).type();
-        if (typeEc || (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::symlink))
-            continue;
-        archives.emplace_back(*order, it->path());
-    }
-    if (ec)
-    {
-        addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not list " + archiveDir.string())));
-        return;
-    }
-    if (archives.size() <= keep)
-        return;
-    std::sort(archives.begin(), archives.end());   // oldest first
-    for (std::size_t i = 0; i < archives.size() - keep; ++i)
-    {
-        std::error_code rmEc;
-        std::filesystem::remove(archives[i].second, rmEc);
-        if (rmEc)
-            addRaisedException(std::make_exception_ptr(std::runtime_error("Archive pruning could not delete " + archives[i].second.string())));
     }
 }
 

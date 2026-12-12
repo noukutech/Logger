@@ -274,8 +274,9 @@ namespace logger
             /**
              * @brief Keep at most this many rotated (archived) log files; 0 (the default) keeps all.
              * After each rotation the oldest archives of this log file beyond the limit are deleted.
-             * With a cap, archives are moved into a directory `<name>.archive` next to the log file and only
-             * files there named exactly like a rotation result (`<name>_<DDMMYYYY>_<HHMMSS>[_<n>]<ext>`)
+             * With a cap, archives are moved into a directory `<file name>.archive` (for example `app.log.archive`)
+             * next to the log file and only files there named exactly like a rotation result
+             * (`<name>_<DDMMYYYY>_<HHMMSS>[_<n>]<ext>`)
              * are ever deleted, so other files in the log directory, including other sinks' logs, are out of
              * reach. Without a cap (0) archives stay beside the log file as before.
              * @return FileOps& Reference to the current object
@@ -451,13 +452,6 @@ namespace logger
              * to ensure that only one thread can populate the file path object at a time.
              */
             void populateFilePathObj(const StdTupple& fileDetails);
-
-            /// Delete the oldest rotated files beyond m_MaxArchives. Best effort; failures are recorded as exceptions.
-            void pruneArchives(std::size_t keep, const std::filesystem::path& archiveDir,
-                               const std::string& archivePrefix, const std::string& extension);
-
-            /// Name for the next archive of this second: the base name, or the base name with a suffix above every existing one
-            std::string nextArchiveName(const std::filesystem::path& archiveDir, const std::string& archivePrefix, const std::string& baseName, const std::string& extension) const;
 
             /// Data members for file opening, closing, reading and writing
             std::string m_FileName;
