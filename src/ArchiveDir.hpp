@@ -118,7 +118,8 @@ namespace logger::detail
                     }
                     ::rewinddir(dir.get());
                     errno = 0;
-                    while (const dirent* entry = ::readdir(dir.get()))
+                    // readdir is only unsafe when one stream is shared between threads; this stream is local to the call
+                    while (const dirent* entry = ::readdir(dir.get()))   // NOLINT(concurrency-mt-unsafe)
                     {
                         const std::string name = entry->d_name;
                         if (name != "." && name != "..")
