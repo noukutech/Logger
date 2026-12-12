@@ -8,6 +8,9 @@
 #include "FileOps.hpp"
 #include "ConsoleOps.hpp"
 
+#include <array>
+#include <atomic>
+#include <thread>
 #include <type_traits>
 #include <future>
 #include <functional>
@@ -379,6 +382,112 @@ TEST_F(LoggerTest, testLogImp)
         std::string("testLogImp"), logType, FORWARD_ANGLE);
     testLoggedData(LOG_TYPE::LOG_IMP, __PRETTY_FUNCTION__, FORWARD_ANGLE);
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
+}
+
+// Item 8: runtime level filter. A filtered macro evaluates no arguments and writes nothing.
+namespace
+{
+    // Restores "everything" on every exit path so no test leaks a level into the next
+    struct LevelGuard
+    {
+        explicit LevelGuard(const LOG_TYPE level) { setLogLevel(level); }
+        ~LevelGuard() { setLogLevel(LOG_TYPE::LOG_DEFAULT); }
+    };
+    int levelArgEvaluations = 0;
+    int levelArg() { return ++levelArgEvaluations; }
+
+    // Evaluations of each macro's argument at the given minimum level: {info, imp, warn, err}
+    std::array<int, 4> evaluationsAt(const LOG_TYPE level)
+    {
+        LevelGuard guard(level);
+        std::array<int, 4> out{};
+        levelArgEvaluations = 0;
+        LOG_INFO("v {}", levelArg());  out[0] = levelArgEvaluations; levelArgEvaluations = 0;
+        LOG_IMP("v {}", levelArg());   out[1] = levelArgEvaluations; levelArgEvaluations = 0;
+        LOG_WARN("v {}", levelArg());  out[2] = levelArgEvaluations; levelArgEvaluations = 0;
+        LOG_ERR("v {}", levelArg());   out[3] = levelArgEvaluations;
+        return out;
+    }
+}
+
+TEST_F(LoggerTest, levelFilterSkipsArgumentEvaluationBelowTheMinimum)
+{
+    using A = std::array<int, 4>;
+    EXPECT_EQ((A{1, 1, 1, 1}), evaluationsAt(LOG_TYPE::LOG_DEFAULT));   // default: everything
+    EXPECT_EQ((A{1, 1, 1, 1}), evaluationsAt(LOG_TYPE::LOG_DBG));
+    EXPECT_EQ((A{1, 1, 1, 1}), evaluationsAt(LOG_TYPE::LOG_INFO));
+    EXPECT_EQ((A{0, 1, 1, 1}), evaluationsAt(LOG_TYPE::LOG_IMP));
+    EXPECT_EQ((A{0, 0, 1, 1}), evaluationsAt(LOG_TYPE::LOG_WARN));
+    EXPECT_EQ((A{0, 0, 0, 1}), evaluationsAt(LOG_TYPE::LOG_ERR));
+    EXPECT_EQ((A{0, 0, 0, 0}), evaluationsAt(LOG_TYPE::LOG_FATAL));
+}
+
+TEST_F(LoggerTest, levelFilterNeverFiltersFatalAndAssert)
+{
+    LevelGuard guard(LOG_TYPE::LOG_FATAL);
+    EXPECT_TRUE(isLogEnabled(LOG_TYPE::LOG_FATAL));
+    EXPECT_TRUE(isLogEnabled(LOG_TYPE::LOG_ASSERT));
+    EXPECT_FALSE(isLogEnabled(LOG_TYPE::LOG_ERR));
+    setLogLevel(LOG_TYPE::LOG_ASSERT);   // same rank as fatal
+    EXPECT_TRUE(isLogEnabled(LOG_TYPE::LOG_FATAL));
+    EXPECT_TRUE(isLogEnabled(LOG_TYPE::LOG_ASSERT));
+}
+
+TEST_F(LoggerTest, levelFilterControlsWhatIsWritten)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    {
+        LevelGuard guard(LOG_TYPE::LOG_WARN);
+        LOG_INFO("lvl-info-record");
+        LOG_IMP("lvl-imp-record");
+        LOG_WARN("lvl-warn-record");
+        LOG_ERR("lvl-err-record");
+        LOG_ENTRY("lvl-entry-record");
+        LOG_LIST(std::vector<std::string>{"lvl-list-item"}, "lvl-list-header");
+        const auto out = drainSinkOutput();
+        EXPECT_EQ(std::string::npos, out.find("lvl-info-record"));
+        EXPECT_EQ(std::string::npos, out.find("lvl-imp-record"));
+        EXPECT_EQ(std::string::npos, out.find("lvl-entry-record"));
+        EXPECT_EQ(std::string::npos, out.find("lvl-list-header"));
+        EXPECT_EQ(std::string::npos, out.find("lvl-list-item")) << "a filtered list still wrote its items";
+        EXPECT_NE(std::string::npos, out.find("lvl-warn-record"));
+        EXPECT_NE(std::string::npos, out.find("lvl-err-record"));
+    }
+    LOG_INFO("lvl-after-reset");   // back to everything
+    EXPECT_NE(std::string::npos, drainSinkOutput().find("lvl-after-reset"));
+}
+
+// The helpers themselves (called without the macros) honour the level too.
+TEST_F(LoggerTest, levelFilterAppliesToDirectHelperCalls)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    LevelGuard guard(LOG_TYPE::LOG_ERR);
+    log_info(__FILE__, __PRETTY_FUNCTION__, __LINE__, "direct-info-record");
+    log_err(__FILE__, __PRETTY_FUNCTION__, __LINE__, "direct-err-record");
+    log_list(__FILE__, __PRETTY_FUNCTION__, __LINE__, std::vector<std::string>{"direct-list-item"}, "direct-list-header");
+    const auto out = drainSinkOutput();
+    EXPECT_EQ(std::string::npos, out.find("direct-list-item"));
+    EXPECT_EQ(std::string::npos, out.find("direct-list-header"));
+    EXPECT_EQ(std::string::npos, out.find("direct-info-record"));
+    EXPECT_NE(std::string::npos, out.find("direct-err-record"));
+}
+
+// Concurrent level changes and logging must be race free (TSan runs this in CI).
+TEST_F(LoggerTest, levelFilterIsThreadSafe)
+{
+    std::atomic<bool> stop{false};
+    std::thread flipper([&] { while (!stop) { setLogLevel(LOG_TYPE::LOG_ERR); setLogLevel(LOG_TYPE::LOG_DEFAULT); } });
+    std::vector<std::thread> loggers;
+    for (int t = 0; t < 3; ++t)
+        loggers.emplace_back([] { for (int i = 0; i < 300; ++i) { (void)isLogEnabled(LOG_TYPE::LOG_INFO); } });
+    for (auto& l : loggers)
+        l.join();
+    stop = true;
+    flipper.join();
+    setLogLevel(LOG_TYPE::LOG_DEFAULT);
+    SUCCEED();
 }
 
 // Item 4: without DEBUG the arguments of the debug macros are never evaluated; with DEBUG they are.

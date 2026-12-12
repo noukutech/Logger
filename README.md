@@ -192,6 +192,10 @@ TEST_F(LoggerTest, testLogEntryExitWithMsg)
 }
 ```
 
+### Runtime level filter
+
+By default every record is written. Call `logger::setLogLevel(LOG_TYPE::LOG_WARN)` (any thread, any time) to write only records of that severity or higher. Severity, lowest first: `LOG_DBG`, `LOG_INFO`, `LOG_IMP`, `LOG_WARN`, `LOG_ERR`, then `LOG_FATAL` and `LOG_ASSERT`, which are never filtered. `LOG_ENTRY`, `LOG_EXIT` and `LOG_LIST` count as `LOG_INFO`. `setLogLevel(LOG_TYPE::LOG_DEFAULT)` writes everything again. The logging macros test the level with one relaxed atomic load before evaluating any argument, so a filtered `LOG_INFO("{}", expensive())` does not call `expensive()`. The level is process wide and is not set by the build; `LOG_DBG` stays additionally compiled out without `DEBUG`.
+
 ## Tests
 
 The library has numerous unit tests that use the `Google Test` framework. Build and run them with CMake:

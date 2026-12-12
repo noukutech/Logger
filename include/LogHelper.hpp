@@ -37,6 +37,7 @@
 
 #include "Logger.hpp"
 
+#include <atomic>
 #include <cstdio>
 
 namespace logger
@@ -60,6 +61,34 @@ namespace logger
     // inline (not static): one mutex/logger per program. Per-TU copies broke when the linker
     // picked one TU's inline template instance for callers in another TU.
     inline std::mutex raceMtx;
+
+    /**
+     * Runtime verbosity filter (P8). Severity order, lowest first: LOG_DBG, LOG_INFO, LOG_IMP, LOG_WARN,
+     * LOG_ERR, then LOG_FATAL and LOG_ASSERT (equal, and never filtered). A record is written when its
+     * rank is at least the configured minimum. The default is "everything", so behaviour is unchanged
+     * until setLogLevel() is called.
+     */
+    constexpr int logRank(const LOG_TYPE type) noexcept
+    {
+        switch (type)
+        {
+            case LOG_TYPE::LOG_DBG:    return 1;
+            case LOG_TYPE::LOG_INFO:   return 2;
+            case LOG_TYPE::LOG_IMP:    return 3;
+            case LOG_TYPE::LOG_WARN:   return 4;
+            case LOG_TYPE::LOG_ERR:    return 5;
+            case LOG_TYPE::LOG_FATAL:
+            case LOG_TYPE::LOG_ASSERT: return 6;
+            default:                   return 0;   // LOG_DEFAULT: lowest, i.e. everything
+        }
+    }
+    inline std::atomic<int> minLogRank{0};
+
+    /// Write only records of this severity or higher (LOG_DEFAULT = everything). Thread safe.
+    inline void setLogLevel(const LOG_TYPE minimum) noexcept { minLogRank.store(logRank(minimum), std::memory_order_relaxed); }
+
+    /// One relaxed atomic load; the logging macros test this before evaluating any argument.
+    inline bool isLogEnabled(const LOG_TYPE type) noexcept { return logRank(type) >= minLogRank.load(std::memory_order_relaxed); }
 
     /**
      * @brief The logger object for the application.
@@ -160,6 +189,8 @@ namespace logger
         // threads are just lurcking around to get
         // a hold of this beautiful lady at the same
         // point of time.
+        if (!isLogEnabled(logType))
+            return;
         // Format outside the lock; raceMtx now only orders sink pushes.
         auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, {}, format_str, args...);
         std::lock_guard<std::mutex> raceLock(raceMtx);
@@ -196,6 +227,8 @@ namespace logger
         // If and only if, it is either a vector or std::list of strings
         if constexpr (is_list<List>::value || is_vector<List>::value)
         {
+            if (!isLogEnabled(LOG_TYPE::LOG_INFO))
+                return;
             logMsg( fileName,
                     funcName,
                     FORWARD_ANGLES,
