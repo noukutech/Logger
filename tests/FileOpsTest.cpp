@@ -1207,7 +1207,7 @@ TEST(FileOpsArchiveTest, archiveDirectoryIsPrivateAndAWorldWritableOneIsRefused)
     }
     struct stat st{};
     ASSERT_EQ(0, ::stat(ad.archiveDir().c_str(), &st));
-    EXPECT_EQ(0u, st.st_mode & (S_IWGRP | S_IWOTH)) << "the archive directory is writable by group or others";
+    EXPECT_EQ(0, static_cast<int>(st.st_mode & (S_IWGRP | S_IWOTH))) << "the archive directory is writable by group or others";
 
     ::chmod(ad.archiveDir().c_str(), 0777);
     const auto before = ad.cappedArchiveCount();
