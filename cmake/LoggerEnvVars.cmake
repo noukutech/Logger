@@ -1,6 +1,5 @@
-# Builds LOGGER_ENV_DEFINES from the LOGGER_* cache options. Same macros as
-# scripts/generate_env_vars_header.py, but string values are emitted as escaped
-# C++ literals and sizes are overflow-checked.
+# Builds LOGGER_ENV_DEFINES from the LOGGER_* cache options: string values are emitted as
+# escaped C++ literals and sizes are overflow-checked.
 
 function(logger_cpp_string out value)
     if(value MATCHES "[\r\n]")
