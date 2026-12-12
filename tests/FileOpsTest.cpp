@@ -36,6 +36,9 @@
 #include "CommonFunc.hpp"
 
 #include <bitset>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <thread>
 #include <set>
 
@@ -1214,3 +1217,26 @@ TEST(FileOpsArchiveTest, sameSecondRotationsKeepTheNewestArchive)
     EXPECT_EQ(number(lastLine(archive)) + 1, number(firstLine(ad.dir / "app.log")))
         << "the kept archive is not the one just before the active file";
 }
+
+#ifndef _WIN32
+// If the directory cannot be listed, the rotated file cannot be named safely: rotation must fail loudly
+// (recorded exception) and nothing may be renamed over an archive it could not see.
+TEST(FileOpsArchiveTest, unlistableDirectoryFailsRotationInsteadOfRiskingAnOverwrite)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "permissions do not restrict root";
+    ArchiveDir ad;
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::permissions(p, std::filesystem::perms::owner_all, ec); } } restore{ad.dir};
+    FileOps file(512, "app.log", ad.dir.string());
+    file.write("first");
+    file.flush();
+    // write + search, but no read: opening and renaming still work, listing does not
+    std::filesystem::permissions(ad.dir, std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec);
+    for (int i = 0; i < 20; ++i)
+        file.write(std::string(60, 'x'));
+    file.flush();
+    EXPECT_FALSE(file.getAllExceptions().empty()) << "rotation should have failed because the directory cannot be listed";
+    std::filesystem::permissions(ad.dir, std::filesystem::perms::owner_all);
+    EXPECT_EQ(0u, ad.archiveCount()) << "a rotated file was created without being able to see existing archives";
+}
+#endif

@@ -518,8 +518,8 @@ archiveOrder(const std::string& name, const std::string& prefix, const std::stri
     std::uint64_t suffix = 0;
     if (body.size() > 15)
     {
-        // `_<n>`: 1 to 9 digits
-        if (body[15] != '_' || body.size() < 17 || body.size() > 25 || !allDigits(16, body.size() - 16))
+        // `_<n>`: 1 to 18 digits (fits uint64_t; nextArchiveName refuses to go past that)
+        if (body[15] != '_' || body.size() < 17 || body.size() > 34 || !allDigits(16, body.size() - 16))
             return std::nullopt;
         suffix = std::stoull(body.substr(16));
     }
@@ -544,9 +544,19 @@ std::string FileOps::nextArchiveName(const std::string& archivePrefix, const std
         if (order && order->first == wanted->first)
             highest = std::max(highest.value_or(0), order->second);
     }
-    if (!highest)
-        return plain;
-    return baseName + "_" + std::to_string(*highest + 1) + extension;
+    // An incomplete scan could pick a name that already exists and make rename() replace that archive
+    if (ec)
+        throw std::runtime_error("Cannot list " + m_FilePathObj.parent_path().string() + " to name the rotated file: " + ec.message());
+    std::string chosen = plain;
+    if (highest)
+    {
+        if (*highest >= 999999999999999999ULL)
+            throw std::runtime_error("Archive suffix limit reached for " + plain);
+        chosen = baseName + "_" + std::to_string(*highest + 1) + extension;
+    }
+    if (std::filesystem::exists(std::filesystem::symlink_status(m_FilePathObj.parent_path() / chosen, ec)))
+        throw std::runtime_error("Rotated file name already exists: " + chosen);
+    return chosen;
 }
 
 void FileOps::pruneArchives(const std::string& archivePrefix, const std::string& extension)
