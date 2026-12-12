@@ -263,6 +263,21 @@ namespace logger
             inline const std::stringstream& getLogStream() const noexcept { return m_logStream; }
 
             /**
+             * @brief Make caller-supplied text safe to put inside one log record.
+             *
+             * Replaces every C0 control byte (0x00-0x1f) except TAB, and DEL (0x7f), with an escape:
+             * `\n`, `\r`, or `\xNN`. A message can then not start a second line that looks like a
+             * separate record, lose text after an embedded NUL, or send terminal escape sequences
+             * (ESC, 0x1b) to the log file or console. Bytes >= 0x80 pass through unchanged, so UTF-8
+             * text is preserved. Backslash is not escaped, so the mapping is not reversible: a literal
+             * `\n` (two characters) and an escaped newline look the same.
+             *
+             * @param [in] text Text to escape.
+             * @return The escaped copy; equal to `text` when nothing needed escaping.
+             */
+            static std::string escapeControlChars(const std::string_view text);
+
+            /**
              * @brief Logs a message with the specified format and arguments.
              * This function formats the log message using the provided format string
              * and arguments, and writes it to the log stream.

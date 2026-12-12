@@ -205,8 +205,13 @@ namespace logger
                     format_str,
                     args...);
 
+            // Each element is caller text: escape it like a message so it stays one line
+            std::vector<std::string> safeList;
+            safeList.reserve(msgList.size());
+            for (const auto& item : msgList)
+                safeList.push_back(Logger::escapeControlChars(item));
             std::lock_guard<std::mutex> raceLock(raceMtx);
-            loggingOps << msgList;
+            loggingOps << safeList;
         }
     }
 
