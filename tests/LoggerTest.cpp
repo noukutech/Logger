@@ -15,8 +15,58 @@
 
 using namespace logger;
 
+// True when the library was built with the file sink; sink-output assertions need the console sink.
+static bool fileSinkActive()
+{
+    return nullptr != dynamic_cast<FileOps*>(&logger::loggingOps);
+}
+
+// Captures stdout for one test body. Scoped (not fixture-wide) so death-test children, which
+// rerun fixture SetUp but abort before TearDown, never open a capture file.
+class SinkCapture
+{
+    public:
+        SinkCapture() { testing::internal::CaptureStdout(); }
+        ~SinkCapture() { (void)drain(); (void)testing::internal::GetCapturedStdout(); }
+        SinkCapture(const SinkCapture&) = delete;
+        SinkCapture& operator=(const SinkCapture&) = delete;
+        // Everything the console sink wrote since the last call; capture is then restarted.
+        static std::string drain()
+        {
+            logger::loggingOps.flush();
+            auto out = testing::internal::GetCapturedStdout();
+            testing::internal::CaptureStdout();
+            return out;
+        }
+};
+
+#define SKIP_IF_FILE_SINK() do { if (fileSinkActive()) GTEST_SKIP() << "asserts console sink output"; } while (0)
+
+// Everything the console sink wrote since the last call; capture is then restarted.
+// The sink is flushed first so records from other threads are included.
+static std::string drainSinkOutput() { return SinkCapture::drain(); }
+
+// A formatter that logs while it is being formatted (nested log call on the same thread).
+struct NestedLogger { int v; };
+template <> struct std::formatter<NestedLogger> : std::formatter<int>
+{
+    auto format(const NestedLogger& n, std::format_context& ctx) const
+    {
+        LOG_INFO("INNER-BODY {}", n.v);
+        return std::formatter<int>::format(n.v, ctx);
+    }
+};
+
+// Logs from its destructor; used to check logging during thread-local teardown.
+struct LogsOnDestroy
+{
+    ~LogsOnDestroy() { LOG_INFO("DTOR-BODY"); }
+};
+
 class LoggerTest : public CommonTestDataGenerator
 {
+    protected:
+
     public:
         std::vector<std::string_view> logTypeStringVec = 
             { "ERR", "INF", "WARN", "DBG", "FATAL", "ASRT", "DEFAULT" };
@@ -48,11 +98,11 @@ class LoggerTest : public CommonTestDataGenerator
             const std::string_view marker,
             const std::string_view logMsg = "") noexcept
         {
-            auto& logStream = loggerObj.getLogStream();
+            const std::string logStream = drainSinkOutput();
             std::ostringstream oss;
             oss << std::this_thread::get_id();
-            EXPECT_TRUE(logStream.str().find(oss.str()) != std::string::npos)
-                << "oss.str() = " << oss.str() << ", " << "logStream.str() = " << logStream.str();
+            EXPECT_TRUE(logStream.find(oss.str()) != std::string::npos)
+                << "oss.str() = " << oss.str() << ", " << "logStream = " << logStream;
             std::string fileName = __FILE__;
             //Remove the parent directory name from the file name (if any)
             auto dirPos = fileName.rfind(FORWARD_SLASH);
@@ -62,23 +112,23 @@ class LoggerTest : public CommonTestDataGenerator
             }
             std::ostringstream().swap(oss);
             oss << fileName;
-            EXPECT_TRUE(logStream.str().find(oss.str()) != std::string::npos)
-                << "oss.str() = " << oss.str() << ", " << "logStream.str() = " << logStream.str();
+            EXPECT_TRUE(logStream.find(oss.str()) != std::string::npos)
+                << "oss.str() = " << oss.str() << ", " << "logStream = " << logStream;
 
-            EXPECT_TRUE(logStream.str().find(Logger::covertLogTypeEnumToString(expLogType)) != std::string::npos);
+            EXPECT_TRUE(logStream.find(Logger::covertLogTypeEnumToString(expLogType)) != std::string::npos);
             ASSERT_TRUE(std::string::npos != prettyFuncName.find(":"));
             auto className = prettyFuncName.substr(0, prettyFuncName.find_first_of(":"));
             className = className.substr(className.rfind(" ") + 1);
             auto funcNameWithoutClassName = prettyFuncName.substr(prettyFuncName.find_last_of(":") + 1);
             funcNameWithoutClassName = funcNameWithoutClassName.substr(0, funcNameWithoutClassName.find_first_of("("));
 
-            EXPECT_TRUE(logStream.str().find(className) != std::string::npos) << "className = " << className << std::endl;
-            EXPECT_TRUE(logStream.str().find(funcNameWithoutClassName) != std::string::npos) << "funcNameWithoutClassName = " << funcNameWithoutClassName;
-            EXPECT_TRUE(logStream.str().find(marker) != std::string::npos);
+            EXPECT_TRUE(logStream.find(className) != std::string::npos) << "className = " << className << std::endl;
+            EXPECT_TRUE(logStream.find(funcNameWithoutClassName) != std::string::npos) << "funcNameWithoutClassName = " << funcNameWithoutClassName;
+            EXPECT_TRUE(logStream.find(marker) != std::string::npos);
 
             if (!logMsg.empty())
             {
-                EXPECT_TRUE(logStream.str().find(logMsg) != std::string::npos);
+                EXPECT_TRUE(logStream.find(logMsg) != std::string::npos);
             }
         }
         static int* funcReturningPointer(const int val1, const int val2) noexcept
@@ -167,6 +217,8 @@ TEST_F(LoggerTest, testLogTypeEnumToString)
 
 TEST_F(LoggerTest, testLogList)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::uintmax_t maxTextSize = 10;
     std::vector<std::string> dataVec;
     std::list<std::string> dataList;
@@ -215,6 +267,8 @@ TEST_F(LoggerTest, testFatalError)
 
 TEST_F(LoggerTest, testLogEntryExit)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     LOG_ENTRY();
     testLoggedData(LOG_TYPE::LOG_INFO, __PRETTY_FUNCTION__, FORWARD_ANGLES);
@@ -225,6 +279,8 @@ TEST_F(LoggerTest, testLogEntryExit)
 
 TEST_F(LoggerTest, testLogEntryExitDebug)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
 #endif
@@ -241,6 +297,8 @@ TEST_F(LoggerTest, testLogEntryExitDebug)
 
 TEST_F(LoggerTest, testLogEntryExitWithMsg)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_INFO);
     LOG_ENTRY("Entering now {} with LOG_TYPE as {:#08x} and log marker as {}", 
@@ -255,6 +313,8 @@ TEST_F(LoggerTest, testLogEntryExitWithMsg)
 
 TEST_F(LoggerTest, testLogEntryExitWithMsgDebugMode)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
 #endif
@@ -275,6 +335,8 @@ TEST_F(LoggerTest, testLogEntryExitWithMsgDebugMode)
 
 TEST_F(LoggerTest, testLogWarning)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_WARN);
     LOG_WARN("Going to exit {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -285,6 +347,8 @@ TEST_F(LoggerTest, testLogWarning)
 
 TEST_F(LoggerTest, testLogInfo)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_INFO);
     LOG_INFO("In {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -295,6 +359,8 @@ TEST_F(LoggerTest, testLogInfo)
 
 TEST_F(LoggerTest, testLogError)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_ERR);
     LOG_ERR("No error to exit {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -305,6 +371,8 @@ TEST_F(LoggerTest, testLogError)
 
 TEST_F(LoggerTest, testLogImp)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_IMP);
     LOG_IMP("It should be working for {} as well with LOG_TYPE as {:#08x} and log marker as {}",
@@ -315,6 +383,8 @@ TEST_F(LoggerTest, testLogImp)
 
 TEST_F(LoggerTest, testLogDbg)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_DBG);
@@ -444,4 +514,44 @@ TEST(LoggerConversionTest, malformedQuotedFormatKeptVerbatim)
     const auto out = logger.getLogStream().str();
     EXPECT_NE(std::string::npos, out.find(R"({"event": {})")) << out;
     EXPECT_NE(std::string::npos, out.find("[format error:")) << out;
+}
+
+
+// Regression: formatting state was shared, so a nested log call from a custom formatter
+// overwrote the outer record's prefix and body.
+TEST_F(LoggerTest, nestedLogCallKeepsOuterRecordIntact)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    LOG_INFO("OUTER-BODY {}", NestedLogger{7});
+    std::istringstream lines(drainSinkOutput());
+    std::vector<std::string> recs;
+    for (std::string l; std::getline(lines, l);)
+        if (!l.empty())
+            recs.push_back(l);
+    ASSERT_EQ(2u, recs.size());
+    EXPECT_NE(std::string::npos, recs[0].find("INNER-BODY 7"));
+    EXPECT_EQ(std::string::npos, recs[0].find("OUTER-BODY"));
+    EXPECT_NE(std::string::npos, recs[1].find("OUTER-BODY 7"));
+    EXPECT_EQ(std::string::npos, recs[1].find("INNER-BODY"));
+    EXPECT_NE(std::string::npos, recs[1].find("nestedLogCallKeepsOuterRecordIntact"));
+}
+
+// Regression: a worker's thread-local destructor may log after other thread-locals are gone.
+TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    std::thread worker([]
+    {
+        thread_local LogsOnDestroy first;  // initialized before the worker's first log call
+        (void)first;
+        LOG_INFO("worker body");
+    });
+    worker.join();
+    const auto out = drainSinkOutput();
+    EXPECT_NE(std::string::npos, out.find("worker body"));
+    EXPECT_NE(std::string::npos, out.find("DTOR-BODY"));
 }

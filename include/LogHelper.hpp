@@ -112,52 +112,35 @@ namespace logger
      * when used in multiple translation units.
      */
     /**
-     * @brief Format a record with the shared logger and return it, without enqueuing it.
-     * @pre The caller holds raceMtx: loggerObj and its assertion condition are shared by all threads.
+     * @brief Format a record and return it, without enqueuing it.
+     * Takes no lock: each call formats on its own Logger, so records built concurrently, by a
+     * nested log call from a custom formatter, or during exit cannot share or outlive formatting state.
+     * @param [in] assertCond condition text for an assertion record; empty otherwise.
      */
     template<typename ...Args>
-    inline std::string formatLocked
+    inline std::string formatRecord
     (   const std::string_view fileName,
         const std::string_view funcName,
         const std::string_view marker,
         const size_t lineNo,
         const std::thread::id& tid,
         const LOG_TYPE& logType,
+        const std::string_view assertCond,
         const std::string_view format_str,
         Args&&... args
     )
     {
-        loggerObj.setFileName(std::string(fileName))
+        Logger tl("%Y%m%d_%H%M%S");
+        if (!assertCond.empty())
+            tl.setAssertCondition(std::string(assertCond));
+        tl.setFileName(std::string(fileName))
                 .setFunctionName(std::string(funcName))
                 .setLineNo(lineNo)
                 .setThreadId(tid)
                 .setMarker(std::string(marker))
                 .setLogType(logType);
-        loggerObj.log(format_str, args...);
-        return loggerObj.getLogStream().str();
-    }
-
-    /**
-     * @brief Format a record with the shared logger and hand it to the logging sink.
-     *
-     * Same as logMsg() but without taking the lock, so a caller (log_assert) can set the
-     * assertion condition and log in one critical section.
-     *
-     * @pre The caller holds raceMtx: loggerObj and its assertion condition are shared by all threads.
-     */
-    template<typename ...Args>
-    inline void logMsgLocked
-    (   const std::string_view fileName,
-        const std::string_view funcName,
-        const std::string_view marker,
-        const size_t lineNo,
-        const std::thread::id& tid,
-        const LOG_TYPE& logType,
-        const std::string_view format_str,
-        Args&&... args
-    )
-    {
-        loggingOps << formatLocked(fileName, funcName, marker, lineNo, tid, logType, format_str, args...);
+        tl.log(format_str, args...);
+        return tl.getLogStream().str();
     }
 
     template<typename ...Args>
@@ -177,8 +160,10 @@ namespace logger
         // threads are just lurcking around to get
         // a hold of this beautiful lady at the same
         // point of time.
+        // Format outside the lock; raceMtx now only orders sink pushes.
+        auto record = formatRecord(fileName, funcName, marker, lineNo, tid, logType, {}, format_str, args...);
         std::lock_guard<std::mutex> raceLock(raceMtx);
-        logMsgLocked(fileName, funcName, marker, lineNo, tid, logType, format_str, args...);
+        loggingOps << record;
     }
 
     /**
@@ -578,21 +563,16 @@ namespace logger
         // Termination must happen even if logging itself fails
         try
         {
-            std::string record;
-            {
-                // Condition and record under one lock, so a concurrent log call cannot clear it or take it
-                std::lock_guard<std::mutex> raceLock(raceMtx);
-                loggerObj.setAssertCondition(std::string(cond));
-                record = formatLocked(fileName,
-                                      funcName,
-                                      FORWARD_ANGLE,
-                                      lineNo,
-                                      std::this_thread::get_id(),
-                                      LOG_TYPE::LOG_ASSERT,
-                                      format_str,
-                                      args...);
-            }
-            // Lock released first: atexit handlers may log, and abort/exit skip destructors so persist now
+            std::string record = formatRecord(fileName,
+                                              funcName,
+                                              FORWARD_ANGLE,
+                                              lineNo,
+                                              std::this_thread::get_id(),
+                                              LOG_TYPE::LOG_ASSERT,
+                                              cond,
+                                              format_str,
+                                              args...);
+            // No lock held: atexit handlers may log, and abort/exit skip destructors so persist now
             persistTerminalRecord(loggingOps, record);
         }
         catch (...) {}
@@ -633,18 +613,15 @@ namespace logger
         // Termination must happen even if logging itself fails (e.g. bad_alloc)
         try
         {
-            std::string record;
-            {
-                std::lock_guard<std::mutex> raceLock(raceMtx);
-                record = formatLocked(fileName,
-                                      funcName,
-                                      FORWARD_ANGLE,
-                                      lineNo,
-                                      std::this_thread::get_id(),
-                                      LOG_TYPE::LOG_FATAL,
-                                      format_str,
-                                      args...);
-            }
+            std::string record = formatRecord(fileName,
+                                              funcName,
+                                              FORWARD_ANGLE,
+                                              lineNo,
+                                              std::this_thread::get_id(),
+                                              LOG_TYPE::LOG_FATAL,
+                                              {},
+                                              format_str,
+                                              args...);
             // abort skips destructors; without this a file sink loses the fatal record
             persistTerminalRecord(loggingOps, record);
         }
