@@ -163,8 +163,10 @@ Logger& Logger::setThreadId(const std::thread::id& val) noexcept
 
 Logger& Logger::setMarker(const std::string& val) noexcept
 {
+    // The marker goes into the record prefix, so it is escaped like any caller text; the
+    // padding arithmetic then uses the escaped length.
     if (!val.empty())
-        m_logMarker = val;
+        m_logMarker = escapeControlChars(val);
 
     return *this;
 }

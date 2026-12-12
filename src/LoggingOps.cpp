@@ -27,6 +27,7 @@
  */
 
 #include "LoggingOps.hpp"
+#include "Logger.hpp"
 #include "Clock.hpp"
 
 #include <sstream>
@@ -418,7 +419,7 @@ void LoggingOps::collectAndPrintExceptions()
             Clock clock("%Y%m%d_%H%M%S");
             ss << m_FieldSep << clock.getLocalTimeStr() << m_FieldSep;
             ss << std::this_thread::get_id() << m_FieldSep;
-            ss << ">> " << excp.what() << "\n";
+            ss << ">> " << Logger::escapeControlChars(excp.what()) << "\n";
             return ss.str();
         };
 

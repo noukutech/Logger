@@ -8,7 +8,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <random>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -371,6 +375,30 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+// LOG-02: the exception log must keep one line per exception even if the text has a newline
+// (file-sink errors can carry the configured path).
+TEST(LoggingOpsChunkTest, exceptionLogEscapesNewlinesInWhat)
+{
+    namespace fs = std::filesystem;
+    const auto oldCwd = fs::current_path();
+    const auto dir = fs::temp_directory_path() / ("logger_excp_" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    fs::current_path(dir);
+    {
+        RecordingSink sink;
+        sink.addRaisedException(std::make_exception_ptr(std::runtime_error("path/a\nFORGED-LINE\x1b[31m")));
+    }
+    fs::current_path(oldCwd);
+    std::ifstream in(dir / "LoggingExceptionsList.txt");
+    ASSERT_TRUE(in.is_open());
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fs::remove_all(dir);
+    EXPECT_EQ(1, std::count(content.begin(), content.end(), '\n')) << content;
+    EXPECT_EQ(std::string::npos, content.find('\x1b')) << content;
+    EXPECT_NE(std::string::npos, content.find("path/a\\nFORGED-LINE\\x1b[31m")) << content;
+}
 
 // Pins the chunk/NUL contract the string-backed queue must keep: a chunk ends at its first '\0'
 // when written, and the next chunk still starts at byte bufferSize - 1 of the record.

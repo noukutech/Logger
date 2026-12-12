@@ -593,6 +593,29 @@ TEST_F(LoggerTest, embeddedNulAndEscapeAreNotLostOrRaw)
     EXPECT_EQ(std::string::npos, out.find('\x1b'));
 }
 
+TEST_F(LoggerTest, markerWithControlCharsStaysOnOneLine)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    logger::logMsg("f.cpp", "void f()", "M\nFORGED\x1b", 7, std::this_thread::get_id(), LOG_TYPE::LOG_INFO, "body");
+    const auto out = drainSinkOutput();
+    EXPECT_EQ(1, std::count(out.begin(), out.end(), '\n'));
+    EXPECT_EQ(std::string::npos, out.find('\x1b'));
+    EXPECT_NE(std::string::npos, out.find("M\\nFORGED\\x1b"));
+}
+
+TEST(LoggerEscapeTest, malformedFormatTextIsEscaped)
+{
+    Logger logger("%Y");
+    EXPECT_NO_THROW(logger.log("bad\n\x1b{", 1));
+    const auto out = logger.getLogStream().str();
+    EXPECT_EQ(std::string::npos, out.find('\n')) << out;
+    EXPECT_EQ(std::string::npos, out.find('\x1b')) << out;
+    EXPECT_NE(std::string::npos, out.find("bad\\n\\x1b{")) << out;
+    EXPECT_NE(std::string::npos, out.find("[format error:")) << out;
+}
+
 TEST_F(LoggerTest, logListItemsAreEscaped)
 {
     SKIP_IF_FILE_SINK();
