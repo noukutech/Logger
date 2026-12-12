@@ -79,6 +79,14 @@ namespace logger
         log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, false, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
     } while (0)                                                                                       \
 
+// Debug-only macros: in a build without DEBUG the call sits in a dead `if (false)`, so the arguments
+// are still compiled and type-checked (no unused-variable warnings) but never evaluated at run time.
+#if defined (DEBUG) || (__DEBUG__)
+    #define LOGGER_DBG_ONLY(call) call;
+#else
+    #define LOGGER_DBG_ONLY(call) if (false) { call; }
+#endif
+
     /**
      * @brief Macro to log an entry point message (in DEBUG mode only)
      * This macro logs a message indicating the entry point of a function or code block.
@@ -89,7 +97,7 @@ namespace logger
 #define LOG_ENTRY_DBG(fmt_str, ...)                                                               \
     do                                                                                             \
     {                                                                                               \
-        log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__);\
+        LOGGER_DBG_ONLY(log_entry(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__));\
     } while (0)                                                                                       \
 
     /**
@@ -102,7 +110,7 @@ namespace logger
 #define LOG_EXIT_DBG(fmt_str, ...)                                                                \
     do                                                                                             \
     {                                                                                               \
-        log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__); \
+        LOGGER_DBG_ONLY(log_exit(__FILE__, __PRETTY_FUNCTION__, __LINE__, true, #fmt_str __VA_OPT__(,) __VA_ARGS__)); \
     } while (0)                                                                                       \
 
     /**
@@ -164,9 +172,8 @@ namespace logger
      * Note: This macro is only compiled and executed in debug mode.
      * @param fmt_str The format string for the log message.
      * @param ... Additional arguments for formatting the log message.
-     * @note This macro is only compiled and executed in debug mode.
-     *       If the code is compiled in release mode, this macro will not generate any code
-     *       and will not log anything.
+     * @note Without DEBUG the arguments are compiled (type-checked) but never evaluated, so an
+     *       expensive or side-effecting argument costs nothing and does not run in a release build.
      *       This is useful for debugging purposes, as it allows developers to log debug messages
      *       without affecting the performance of the release build.
      *       It is recommended to use this macro for logging debug messages only,
@@ -177,7 +184,7 @@ namespace logger
     #define LOG_DBG(fmt_str, ...)                                                         \
     do                                                                                     \
     {                                                                                       \
-        log_dbg(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__); \
+        LOGGER_DBG_ONLY(log_dbg(__FILE__, __PRETTY_FUNCTION__, __LINE__, fmt_str __VA_OPT__(,) __VA_ARGS__)); \
     } while (0)                                                                               \
 
     /**
