@@ -25,9 +25,9 @@
 /*
  * Author: Nouku Technologies
  *
- * NOTE: This file is auto-generated. Do NOT modify this file manually.
- *       If changes are needed, please modify the generating Python script:
- *       generate_env_vars_header.py
+ * NOTE: This is an empty placeholder. The build defines the logging options
+ *       (FILE_LOGGING, LOG_FILE_NAME, ...) from the LOGGER_* CMake options, and a
+ *       generated header of the same name shadows this one (see CMakeLists.txt).
  */
 
 #ifndef ENV_VARS_HPP
