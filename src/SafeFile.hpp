@@ -1,7 +1,8 @@
 /*
  * Internal helpers (not installed): open log files without following a symlink at the final
- * path component and create them with mode 0640, so a local user who can write the log directory
- * cannot redirect log writes into another file (LOG-01) or read the log by default (NEW-2).
+ * path component, accept only regular files, and create them with mode 0640 (LOG-01, NEW-2).
+ * Limits: a symlinked parent directory is still followed and a hard link to another file is not
+ * detected, so this does not stop a user who controls the log directory from every redirect.
  *
  * POSIX only. On Windows (MinGW) these fall back to std::ofstream with no symlink protection.
  */

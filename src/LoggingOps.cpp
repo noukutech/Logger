@@ -412,7 +412,11 @@ void LoggingOps::collectAndPrintExceptions()
 {
     // Check for if there is any data write exceptions
     // before quitting. If so, log them in a common file
-    if (!m_excpPtrVec.empty())
+    if (m_excpPtrVec.empty())
+        return;
+    // Best-effort report, called from the destructor: nothing in here (formatting, allocation,
+    // current_path, locking) may throw out of it, or the process terminates.
+    try
     {
         auto constructMsg = [](const std::exception& excp)
         {
@@ -451,6 +455,10 @@ void LoggingOps::collectAndPrintExceptions()
         // No symlink at the final component, mode 0640 (LOG-01 / NEW-2); a refused open drops the report as before
         (void)detail::writeLogFile(filePathObj, detail::OpenMode::Append, text);
         fileLock.unlock();
+    }
+    catch (...)
+    {
+        // The report is lost; there is nowhere left to report that to
     }
 }
 

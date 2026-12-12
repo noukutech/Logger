@@ -327,6 +327,15 @@ TEST(LoggingOpsSecurityTest, overThresholdSymlinkTargetIsNotWrittenDuringRotatio
         file.flush();
     }
     EXPECT_EQ(std::string(4096, 'p'), slurp(victim));
+
+    // The symlink itself was rotated away to an archive name; a fresh regular file holds the record
+    bool sawArchiveSymlink = false;
+    for (const auto& entry : std::filesystem::directory_iterator(sd.dir))
+        if (entry.is_symlink() && entry.path().filename() != "victim.txt")
+            sawArchiveSymlink = true;
+    EXPECT_TRUE(sawArchiveSymlink) << "rotation did not move the symlink to an archive name";
+    ASSERT_TRUE(std::filesystem::is_regular_file(sd.dir / "rot.log")) << "no fresh log file after rotation";
+    EXPECT_NE(std::string::npos, slurp(sd.dir / "rot.log").find("record that must not reach the victim"));
 }
 #endif
 
