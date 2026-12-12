@@ -301,13 +301,15 @@ If you want different level/style of logging you can easily extend the code by d
 All the important methods are virtual in nature so that can be easily extended.
 
 > **Upgrading to 0.2:** the element type of the sink queue (`BufferQ`, used by the virtual
-> `writeToOutStreamObject`) changed from a fixed 4 KiB array to `std::string`. This is a source and
-> binary change for any class that overrides `writeToOutStreamObject`: read each element with
-> `c_str()` (a chunk still ends at its first `'\0'`) and rebuild against the matching headers.
-> Rebuild every consumer of a shared library too. The CMake build gives the shared library a
-> `0.2` soname so older binaries refuse to bind to it; the `makefile` / `buildNinstall.sh` shared build
-> installs an unversioned `liblogger.so`, so an in-place upgrade there is not protected: rebuild all
-> consumers and custom sinks, and do not mix old and new headers.
+> `writeToOutStreamObject`) changed from a fixed 4 KiB array to `std::string`. Any class that
+> overrides `writeToOutStreamObject` must read each element with `c_str()` (a chunk still ends at its
+> first `'\0'`). **Upgrading from an earlier, unversioned build requires rebuilding and relinking every
+> consumer and every custom sink against the matching headers before running it with 0.2**, for both
+> installation paths. The CMake build gives the shared library a `0.2` soname, which protects consumers
+> linked against 0.2 from a later incompatible library; it does not protect binaries linked against an
+> earlier build, which may still resolve the unversioned `liblogger.so`. The `makefile` /
+> `buildNinstall.sh` shared build installs an unversioned `liblogger.so` and has no such protection at all.
+> Do not mix old and new headers or binaries.
 
 ## Bonus
 
