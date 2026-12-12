@@ -98,6 +98,9 @@ using namespace logger;
         try
         {
             auto pFileOps = std::make_unique<FileOps>(fileSize, fileName, filePath, fileExtn);
+#ifdef MAX_ARCHIVES
+            pFileOps->setMaxArchives(MAX_ARCHIVES);
+#endif // MAX_ARCHIVES
             // FileOps does not open the file up front, so check the resolved destination here:
             // a LOG_FILE_NAME like "/missing-dir/app.log" must not bind the logger to a dead sink
             const auto target = pFileOps->getFilePathObj();

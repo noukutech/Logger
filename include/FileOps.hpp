@@ -35,6 +35,7 @@
 
 #include "LoggingOps.hpp"
 
+#include <atomic>
 #include <fstream>
 #include <string>
 #include <filesystem>
@@ -271,6 +272,19 @@ namespace logger
             inline FileOps& setMaxFileSize(const std::uintmax_t fileSize)   { m_MaxFileSize = fileSize; return *this;           }
 
             /**
+             * @brief Keep at most this many rotated (archived) log files; 0 (the default) keeps all.
+             * After each rotation the oldest archives of this log file beyond the limit are deleted.
+             * With a cap, archives are moved into a directory `<file name>.archive` (for example `app.log.archive`)
+             * next to the log file and only files there named exactly like a rotation result
+             * (`<name>_<DDMMYYYY>_<HHMMSS>[_<n>]<ext>`)
+             * are ever deleted, so other files in the log directory, including other sinks' logs, are out of
+             * reach. Without a cap (0) archives stay beside the log file as before.
+             * @return FileOps& Reference to the current object
+             */
+            inline FileOps& setMaxArchives(const std::size_t maxArchives)   { m_MaxArchives = maxArchives; return *this;       }
+            inline std::size_t getMaxArchives() const                       { return m_MaxArchives;                            }
+
+            /**
              * @brief Get the file name
              *
              * @return std::string The file name
@@ -446,6 +460,7 @@ namespace logger
             DataQ m_FileContent;
             std::filesystem::path m_FilePathObj;
             std::uintmax_t m_MaxFileSize;
+            std::atomic<std::size_t> m_MaxArchives{0};   ///< 0 = unlimited; atomic because the setter may run during a rotation
             mutable std::mutex m_FileOpsMutex;   ///< Sole guard for file I/O and m_FileContent; RAII locks release it on every exit, including throws.
             std::mutex m_rotateMtx;              ///< Serializes existence check, size check, rotation and enqueue in writeDataTo().
     };

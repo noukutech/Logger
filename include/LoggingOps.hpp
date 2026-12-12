@@ -126,9 +126,24 @@ namespace logger
              *
              * @param [in] excpPtr The exception pointer to be added
              * @note This function is thread safe. It uses mutex to ensure that
-             * only one thread can add an exception at a time.
+             * only one thread can add an exception at a time. At most maxStoredExceptions are kept
+             * (the first ones, which usually hold the root cause); later ones are only counted, and the
+             * count is written to the exception log, so a persistent failure cannot grow memory without bound.
              */
-            inline void addRaisedException(const std::exception_ptr& excpPtr)      { std::scoped_lock<std::mutex> lock(m_excpMtx); m_excpPtrVec.emplace_back(excpPtr); }
+            inline void addRaisedException(const std::exception_ptr& excpPtr)
+            {
+                std::scoped_lock<std::mutex> lock(m_excpMtx);
+                if (m_excpPtrVec.size() >= maxStoredExceptions)
+                    ++m_excpDropped;
+                else
+                    m_excpPtrVec.emplace_back(excpPtr);
+            }
+
+            /// How many exceptions were counted but not stored because maxStoredExceptions was reached.
+            inline std::size_t getDroppedExceptionCount()                          { std::scoped_lock<std::mutex> lock(m_excpMtx); return m_excpDropped; }
+
+            /// Upper bound on stored exception pointers.
+            static constexpr std::size_t maxStoredExceptions = 1024;
 
             /**
              * @brief Default constructor for LoggingOps class
@@ -477,7 +492,8 @@ namespace logger
              * during the data operations.
              */
             std::vector<std::exception_ptr> m_excpPtrVec;
-            std::mutex m_excpMtx;   ///< Guards m_excpPtrVec against concurrent producers and the watcher.
+            std::size_t m_excpDropped = 0;   ///< Exceptions not stored because the vector was full; guarded by m_excpMtx.
+            std::mutex m_excpMtx;   ///< Guards m_excpPtrVec and m_excpDropped against concurrent producers and the watcher.
 
         private:
             /**

@@ -34,8 +34,16 @@
 
 #include "FileOps.hpp"
 #include "CommonFunc.hpp"
+#include "../src/ArchiveDir.hpp"   // internal helper under test
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <fcntl.h>
+#endif
 
 #include <bitset>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <thread>
 #include <set>
 
@@ -1048,3 +1056,361 @@ TEST_F(FileOpsTests, testRotationExactFitDoesNotRotate)
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+namespace
+{
+    struct ArchiveDir
+    {
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("logger_arch_" + CommonTestDataGenerator::generateRandomText(8));
+        ArchiveDir() { std::filesystem::create_directories(dir); }
+        ~ArchiveDir() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+
+        // Files in `where` named like rotated files of "app.log": app_<DDMMYYYY>_<HHMMSS>[_n].log
+        static size_t archivesIn(const std::filesystem::path& where)
+        {
+            size_t n = 0;
+            for (const auto& e : std::filesystem::directory_iterator(where))
+            {
+                const auto name = e.path().filename().string();
+                if (name.rfind("app_", 0) == 0 && name.size() > 5 && std::isdigit(static_cast<unsigned char>(name[4])))
+                    ++n;
+            }
+            return n;
+        }
+        size_t archiveCount() const { return archivesIn(dir); }                      // uncapped layout: beside the log
+        std::filesystem::path archiveDir() const { return dir / "app.log.archive"; }    // capped layout
+        size_t cappedArchiveCount() const { return archivesIn(archiveDir()); }
+    };
+
+    void writeRecords(FileOps& file, const int count)
+    {
+        for (int i = 0; i < count; ++i)
+            file.write("record_" + std::to_string(i));
+        file.flush();
+    }
+
+    std::string slurpFile(const std::filesystem::path& p)
+    {
+        std::ifstream in(p);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+}
+
+// LOG-03: with a cap, rotation moves archives into <file name>.archive and deletes the oldest beyond the cap.
+TEST(FileOpsArchiveTest, maxArchivesKeepsOnlyTheNewestInTheArchiveDirectory)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(3);
+        writeRecords(file, 400);
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    EXPECT_EQ(3u, ad.cappedArchiveCount());
+    EXPECT_EQ(0u, ad.archiveCount()) << "capped archives must not be left beside the log file";
+    EXPECT_TRUE(std::filesystem::is_regular_file(ad.dir / "app.log"));
+    bool newestKept = false, oldestKept = false;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(ad.dir))
+    {
+        if (!e.is_regular_file())
+            continue;
+        std::ifstream in(e.path());
+        for (std::string line; std::getline(in, line);)
+        {
+            if (line == "record_399")
+                newestKept = true;
+            if (line == "record_0")
+                oldestKept = true;
+        }
+    }
+    EXPECT_TRUE(newestKept);
+    EXPECT_FALSE(oldestKept) << "the oldest archive was kept while newer ones were deleted";
+}
+
+// Default (no cap) keeps every archive beside the log file: layout and behaviour unchanged.
+TEST(FileOpsArchiveTest, noCapKeepsEveryArchiveBesideTheLog)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        EXPECT_EQ(0u, file.getMaxArchives());
+        writeRecords(file, 400);
+    }
+    EXPECT_GT(ad.archiveCount(), 3u);
+    EXPECT_FALSE(std::filesystem::exists(ad.archiveDir()));
+}
+
+// Files in the log directory are out of reach of pruning, including another sink's active file that is
+// named exactly like a rotation result of this one, and archives of a sink with a similar name.
+TEST(FileOpsArchiveTest, pruningNeverReachesOtherFilesInTheLogDirectory)
+{
+    ArchiveDir ad;
+    { std::ofstream(ad.dir / "app_01012020_000000.log") << "another sink's active file"; }
+    { std::ofstream(ad.dir / "app_notes.log") << "mine"; }
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 300);
+    }
+    EXPECT_EQ("another sink's active file", slurpFile(ad.dir / "app_01012020_000000.log"));
+    EXPECT_EQ("mine", slurpFile(ad.dir / "app_notes.log"));
+    EXPECT_EQ(1u, ad.cappedArchiveCount());
+}
+
+// Two capped sinks with similar names keep separate archive directories.
+TEST(FileOpsArchiveTest, similarlyNamedSinksKeepSeparateArchiveDirectories)
+{
+    ArchiveDir ad;
+    {
+        FileOps first(512, "app.log", ad.dir.string());
+        FileOps second(512, "app.log.worker.log", ad.dir.string());
+        first.setMaxArchives(1);
+        second.setMaxArchives(1);
+        writeRecords(first, 300);
+        writeRecords(second, 300);
+    }
+    EXPECT_EQ(1u, ad.cappedArchiveCount());
+    size_t workerArchives = 0;
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir / "app.log.worker.log.archive"))
+        if (e.path().filename().string().rfind("app.log.worker_", 0) == 0)
+            ++workerArchives;
+    EXPECT_EQ(1u, workerArchives);
+}
+
+// Same stem, different extension: each sink has its own archive directory (named after the full file name).
+TEST(FileOpsArchiveTest, sameStemDifferentExtensionKeepsSeparateArchiveDirectories)
+{
+    ArchiveDir ad;
+    {
+        FileOps log(512, "app.log", ad.dir.string());
+        FileOps txt(512, "app.txt", ad.dir.string());
+        log.setMaxArchives(1);
+        txt.setMaxArchives(1);
+        writeRecords(log, 300);
+        writeRecords(txt, 300);
+    }
+    EXPECT_EQ(1u, ad.archivesIn(ad.dir / "app.log.archive"));
+    EXPECT_EQ(1u, ad.archivesIn(ad.dir / "app.txt.archive"));
+}
+
+#ifndef _WIN32
+// An archive directory that others can write to is refused, and one we create is private.
+TEST(FileOpsArchiveTest, archiveDirectoryIsPrivateAndAWorldWritableOneIsRefused)
+{
+    ArchiveDir ad;
+    struct UmaskGuard { mode_t old = ::umask(0); ~UmaskGuard() { ::umask(old); } } umaskGuard;   // the mode below is then exactly what the library asked for
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 100);
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    struct stat st{};
+    ASSERT_EQ(0, ::stat(ad.archiveDir().c_str(), &st));
+    EXPECT_EQ(0, static_cast<int>(st.st_mode & (S_IWGRP | S_IWOTH))) << "the archive directory is writable by group or others";
+
+    ::chmod(ad.archiveDir().c_str(), 0777);
+    const auto before = ad.cappedArchiveCount();
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 100);
+        EXPECT_FALSE(file.getAllExceptions().empty());
+    }
+    EXPECT_EQ(before, ad.cappedArchiveCount()) << "rotation used a world-writable archive directory";
+}
+
+// Once the directory is open, replacing its path with a symlink must not redirect listing, moving or
+// deleting: everything goes through the descriptor taken at open time.
+TEST(FileOpsArchiveTest, pinnedArchiveDirectoryIgnoresASwappedPath)
+{
+    ArchiveDir ad;
+    const auto outside = ad.dir / "outside";
+    std::filesystem::create_directories(outside);
+    { std::ofstream(outside / "app_01012000_000000.log") << "must survive"; }
+    std::filesystem::create_directories(ad.archiveDir());
+    { std::ofstream(ad.archiveDir() / "app_01012000_000000.log") << "old"; }
+    { std::ofstream(ad.archiveDir() / "app_01012001_000000.log") << "newer"; }
+
+    std::string error;
+    auto handle = logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error);
+    ASSERT_TRUE(handle.has_value()) << error;
+
+    // After the open: move the real directory away and put a symlink to "outside" in its place
+    std::filesystem::rename(ad.archiveDir(), ad.dir / "moved");
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(outside, ad.archiveDir(), ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    const auto problems = logger::detail::pruneArchives(*handle, 1, "app_", ".log");
+    EXPECT_TRUE(problems.empty());
+    EXPECT_EQ("must survive", slurpFile(outside / "app_01012000_000000.log")) << "pruning followed the swapped path";
+    EXPECT_FALSE(std::filesystem::exists(ad.dir / "moved" / "app_01012000_000000.log")) << "the oldest archive was not pruned through the handle";
+    EXPECT_TRUE(std::filesystem::exists(ad.dir / "moved" / "app_01012001_000000.log"));
+}
+
+// Neither listing nor a refused open may leak descriptors, and the pinned descriptor is close-on-exec.
+TEST(FileOpsArchiveTest, archiveDirectoryHandlingDoesNotLeakDescriptors)
+{
+    ArchiveDir ad;
+    std::filesystem::create_directories(ad.archiveDir());
+    { std::ofstream(ad.archiveDir() / "app_01012000_000000.log") << "x"; }
+    const auto openFds = []
+    {
+        int n = 0;
+        for (int fd = 0; fd < 1024; ++fd)
+            if (::fcntl(fd, F_GETFD) != -1)
+                ++n;
+        return n;
+    };
+    const int before = openFds();
+    {
+        std::string error;
+        auto handle = logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error);
+        ASSERT_TRUE(handle.has_value()) << error;
+        for (int i = 0; i < 300; ++i)
+        {
+            std::error_code ec;
+            EXPECT_EQ(1u, handle->names(ec).size());
+        }
+        EXPECT_EQ(before + 1, openFds()) << "listing left a descriptor open";
+    }
+    EXPECT_EQ(before, openFds()) << "the handle did not close its descriptor";
+
+    ::chmod(ad.archiveDir().c_str(), 0777);   // refused after the open: the descriptor must still be closed
+    for (int i = 0; i < 300; ++i)
+    {
+        std::string error;
+        EXPECT_FALSE(logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error).has_value());
+    }
+    EXPECT_EQ(before, openFds()) << "a refused open leaked descriptors";
+}
+#endif
+
+// A symlink with an archive-style name inside the archive directory is removed itself; its target is never
+// touched, and the target's modification time plays no part in which real archives survive (ranking is by name).
+TEST(FileOpsArchiveTest, prunedSymlinkArchiveLeavesItsTarget)
+{
+    ArchiveDir ad;
+    std::filesystem::create_directories(ad.archiveDir());
+    const auto victim = ad.dir / "victim.txt";
+    { std::ofstream(victim) << "precious"; }   // newer than anything else here
+    std::error_code ec;
+    std::filesystem::create_symlink(victim, ad.archiveDir() / "app_01012000_000000.log", ec);
+    if (ec)
+        GTEST_SKIP() << "cannot create symlinks here: " << ec.message();
+    std::filesystem::create_symlink(ad.dir / "does_not_exist", ad.archiveDir() / "app_01012001_000000.log");   // dangling
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(2);
+        writeRecords(file, 300);
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    EXPECT_FALSE(std::filesystem::is_symlink(ad.archiveDir() / "app_01012000_000000.log"));
+    EXPECT_FALSE(std::filesystem::is_symlink(ad.archiveDir() / "app_01012001_000000.log"));
+    EXPECT_EQ(2u, ad.cappedArchiveCount());
+    EXPECT_EQ("precious", slurpFile(victim));
+}
+
+// The archive directory itself must be a real directory: a symlink there would redirect archives elsewhere.
+TEST(FileOpsArchiveTest, archiveDirectoryThatIsASymlinkIsRefused)
+{
+    ArchiveDir ad;
+    const auto elsewhere = ad.dir / "elsewhere";
+    std::filesystem::create_directories(elsewhere);
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(elsewhere, ad.archiveDir(), ec);
+    if (ec)
+        GTEST_SKIP() << "cannot create symlinks here: " << ec.message();
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(2);
+        writeRecords(file, 100);
+        EXPECT_FALSE(file.getAllExceptions().empty());
+    }
+    EXPECT_EQ(0u, ad.archivesIn(elsewhere)) << "an archive was moved through the symlinked archive directory";
+}
+
+// Rotation order comes from the name, not from the clock: with identical mtimes, _10 is newer than _2.
+TEST(FileOpsArchiveTest, equalTimestampsStillDeleteOldestFirst)
+{
+    ArchiveDir ad;
+    std::filesystem::create_directories(ad.archiveDir());
+    const auto same = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    for (const auto* name : {"app_01012020_000000.log", "app_01012020_000000_2.log", "app_01012020_000000_10.log"})
+    {
+        { std::ofstream(ad.archiveDir() / name) << name; }
+        std::filesystem::last_write_time(ad.archiveDir() / name, same);
+    }
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(2);
+        for (int i = 0; i < 10; ++i)
+            file.write(std::string(60, 'x'));   // ~610 bytes in a 512-byte file: exactly one rotation
+        file.flush();
+        EXPECT_TRUE(file.getAllExceptions().empty());
+    }
+    EXPECT_FALSE(std::filesystem::exists(ad.archiveDir() / "app_01012020_000000.log"));
+    EXPECT_FALSE(std::filesystem::exists(ad.archiveDir() / "app_01012020_000000_2.log"));
+    EXPECT_TRUE(std::filesystem::exists(ad.archiveDir() / "app_01012020_000000_10.log"));
+    EXPECT_EQ(2u, ad.cappedArchiveCount());
+}
+
+// Many rotations inside one second with a cap of 1: the surviving archive must be the newest one, i.e.
+// it directly precedes the active file. ("First free suffix" naming used to give a pruned plain name
+// back to a newer archive, which then sorted as the oldest and was deleted.)
+TEST(FileOpsArchiveTest, sameSecondRotationsKeepTheNewestArchive)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.setMaxArchives(1);
+        writeRecords(file, 400);
+    }
+    const auto firstLine = [](const std::filesystem::path& p) { std::ifstream in(p); std::string l; std::getline(in, l); return l; };
+    const auto lastLine = [](const std::filesystem::path& p) { std::ifstream in(p); std::string l, last; while (std::getline(in, l)) last = l; return last; };
+    std::filesystem::path archive;
+    for (const auto& e : std::filesystem::directory_iterator(ad.archiveDir()))
+        archive = e.path();
+    ASSERT_EQ(1u, ad.cappedArchiveCount());
+    const auto number = [](const std::string& line) { return std::stoi(line.substr(line.find('_') + 1)); };
+    EXPECT_EQ(number(lastLine(archive)) + 1, number(firstLine(ad.dir / "app.log")))
+        << "the kept archive is not the one just before the active file";
+}
+
+#ifndef _WIN32
+// A directory that can be written and searched but not listed must not stop uncapped rotation: the
+// rotated file is named by probing, every record is kept, and nothing is renamed over an existing archive.
+TEST(FileOpsArchiveTest, unlistableDirectoryStillRotatesWithoutLosingRecords)
+{
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "permissions do not restrict root";
+    ArchiveDir ad;
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::permissions(p, std::filesystem::perms::owner_all, ec); } } restore{ad.dir};
+    {
+        FileOps file(512, "app.log", ad.dir.string());
+        file.write("first");
+        file.flush();
+        // write + search, but no read: opening and renaming still work, listing does not
+        std::filesystem::permissions(ad.dir, std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec);
+        for (int i = 0; i < 40; ++i)
+            file.write("record_" + std::to_string(i) + std::string(54, 'x'));   // forces several rotations in one second
+        file.flush();
+        EXPECT_TRUE(file.getAllExceptions().empty());
+        std::filesystem::permissions(ad.dir, std::filesystem::perms::owner_all);
+    }
+    int lines = 0;
+    std::set<std::string> seen;
+    for (const auto& e : std::filesystem::directory_iterator(ad.dir))
+    {
+        std::ifstream in(e.path());
+        for (std::string line; std::getline(in, line);)
+        {
+            ++lines;
+            seen.insert(line.substr(0, line.find('x')));
+        }
+    }
+    EXPECT_EQ(41, lines) << "a record was lost or overwritten";
+    EXPECT_GT(ad.archiveCount(), 1u);
+}
+#endif
