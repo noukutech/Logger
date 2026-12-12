@@ -381,6 +381,26 @@ TEST_F(LoggerTest, testLogImp)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
 }
 
+// Item 4: without DEBUG the arguments of the debug macros are never evaluated; with DEBUG they are.
+namespace
+{
+    int dbgArgEvaluations = 0;
+    int countedArg() { return ++dbgArgEvaluations; }
+}
+
+TEST_F(LoggerTest, debugMacroArgumentsAreEvaluatedOnlyInDebugBuilds)
+{
+    dbgArgEvaluations = 0;
+    LOG_DBG("value {}", countedArg());
+    LOG_ENTRY_DBG("value {}", countedArg());
+    LOG_EXIT_DBG("value {}", countedArg());
+#if defined (DEBUG) || (__DEBUG__)
+    EXPECT_EQ(3, dbgArgEvaluations);
+#else
+    EXPECT_EQ(0, dbgArgEvaluations) << "debug macro arguments were evaluated in a non-DEBUG build";
+#endif
+}
+
 TEST_F(LoggerTest, testLogDbg)
 {
     SKIP_IF_FILE_SINK();
