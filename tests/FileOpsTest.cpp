@@ -1,5 +1,5 @@
-//leaks --atExit --list -- ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=3 --gtest_filter="FileOpsTests.*"
-//leaks --atExit --list -- ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=3 --gtest_filter=FileOpsTests.testWriteFileWith_1_Byte_Hex_DataStream
+//leaks --atExit --list -- ./build-test/logger_tests --gtest_shuffle --gtest_repeat=3 --gtest_filter="FileOpsTests.*"
+//leaks --atExit --list -- ./build-test/logger_tests --gtest_shuffle --gtest_repeat=3 --gtest_filter=FileOpsTests.testWriteFileWith_1_Byte_Hex_DataStream
 
 /*
  * FileOpsTest.cpp

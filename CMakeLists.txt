@@ -139,7 +139,7 @@ if(LOGGER_BUILD_TESTS)
     # Tests include headers by bare name, so they get include/ and tests/ directly.
     target_include_directories(logger_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-    # Same as the makefile: the Debug test build defines DEBUG (several tests need it).
+    # The Debug test build defines DEBUG (several tests need it).
     target_compile_definitions(logger_tests PRIVATE $<$<CONFIG:Debug>:DEBUG>)
     target_link_libraries(logger_tests PRIVATE logger GTest::gtest Threads::Threads)
     logger_set_warnings(logger_tests)
