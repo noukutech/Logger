@@ -44,7 +44,10 @@ namespace logger
 {
     constexpr size_t bufferSize = 4097; //4KB each line length max (+1 for NULL char)
 
-    using BufferQ = std::queue<std::array<char, bufferSize>>;
+    /// One queue element per chunk of at most bufferSize - 1 bytes. Elements are sized to their
+    /// content, so a short record no longer reserves a full 4 KiB slot. Writers must read an
+    /// element with c_str(): like the old fixed array, a chunk ends at its first '\0'.
+    using BufferQ = std::queue<std::string>;
 
     class LoggingOps
     {

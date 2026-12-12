@@ -261,7 +261,7 @@ namespace
                 bool sawTerminal = false;
                 while (!dataQueue.empty())
                 {
-                    const char* rec = dataQueue.front().data();
+                    const char* rec = dataQueue.front().c_str();
                     if (std::strncmp(rec, "old", 3) == 0)
                         fail = true;
                     if (std::strncmp(rec, "terminal", 8) == 0)
@@ -346,7 +346,7 @@ namespace
             void writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr&) override
             {
                 std::scoped_lock<std::mutex> l(m_mtx);
-                while (!dataQueue.empty()) { m_written.emplace_back(dataQueue.front().data()); dataQueue.pop(); }
+                while (!dataQueue.empty()) { m_written.emplace_back(dataQueue.front().c_str()); dataQueue.pop(); }
             }
         private:
             std::mutex m_mtx;

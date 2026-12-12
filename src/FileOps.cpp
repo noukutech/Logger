@@ -518,12 +518,11 @@ void FileOps::writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr& ex
         std::unique_lock<std::mutex> fileLock(m_FileOpsMutex);
 
         std::ofstream file(m_FilePathObj, std::ios::out | std::ios::app | std::ios::binary);
-        std::array<char, bufferSize> data{};
         if (file.is_open())
         {
             while (!dataQueue.empty())
             {
-                file << dataQueue.front().data();
+                file << dataQueue.front().c_str();
                 file.put(file.widen('\n'));   // what std::endl wrote; close() below flushes the whole batch once
                 dataQueue.pop();
             }
@@ -543,7 +542,7 @@ void FileOps::writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr& ex
             osstr << "WRITING_ERROR : [";
             osstr << std::this_thread::get_id();
             osstr << "]: File [" << m_FilePathObj.string();
-            osstr << "] can not be opened to write log data: " << data.data() << "\n";
+            osstr << "] can not be opened to write log data: " << "\n";
             errMsg = osstr.str();
         }
         fileLock.unlock();
