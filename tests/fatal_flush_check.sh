@@ -78,4 +78,20 @@ if $CXX -std=c++20 -Iinclude "${EXTRA[@]}" -DFILE_LOGGING "-DLOG_FILE_NAME=\"$TM
 else
   echo "FATAL_PRIORFAIL: build failed"; fail=1
 fi
+# LOG-01: a symlink planted at the log path must not redirect records into its target.
+# The logger refuses the path and falls back to the console; the victim file must stay untouched.
+printf '#include "LOGGER_MACROS.hpp"\nusing namespace logger;\nint main() { LOG_INFO("symlink-record"); return 0; }\n' > "$TMP/SYMLINK.cpp"
+printf 'precious\n' > "$TMP/victim.txt"
+ln -s "$TMP/victim.txt" "$TMP/SYMLINK.log" || { echo "SYMLINK: FAIL (could not create the symlink)"; fail=1; }
+if $CXX -std=c++20 -Iinclude "${EXTRA[@]}" -DFILE_LOGGING "-DLOG_FILE_NAME=\"$TMP/SYMLINK.log\"" src/*.cpp "$TMP/SYMLINK.cpp" -o "$TMP/SYMLINK"; then
+  (cd "$TMP" && perl -e 'alarm 30; exec @ARGV' ./SYMLINK >"$TMP/SYMLINK.out" 2>&1); rc=$?
+  # The refused path falls back to the console, so the record must still be delivered there
+  if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/victim.txt")" = "precious" ] && grep -q "symlink-record" "$TMP/SYMLINK.out"; then
+    echo "SYMLINK: ok (exit=$rc, victim file untouched, record delivered on the console)"
+  else
+    echo "SYMLINK: FAIL (exit=$rc; victim file: $(tr '\n' '|' < "$TMP/victim.txt"))"; fail=1
+  fi
+else
+  echo "SYMLINK: build failed"; fail=1
+fi
 exit $fail

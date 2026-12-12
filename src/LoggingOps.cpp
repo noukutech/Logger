@@ -28,6 +28,7 @@
 
 #include "LoggingOps.hpp"
 #include "Logger.hpp"
+#include "SafeFile.hpp"
 #include "Clock.hpp"
 
 #include <sstream>
@@ -411,7 +412,11 @@ void LoggingOps::collectAndPrintExceptions()
 {
     // Check for if there is any data write exceptions
     // before quitting. If so, log them in a common file
-    if (!m_excpPtrVec.empty())
+    if (m_excpPtrVec.empty())
+        return;
+    // Best-effort report, called from the destructor: nothing in here (formatting, allocation,
+    // current_path, locking) may throw out of it, or the process terminates.
+    try
     {
         auto constructMsg = [](const std::exception& excp)
         {
@@ -429,24 +434,31 @@ void LoggingOps::collectAndPrintExceptions()
         auto filePathObj = std::filesystem::path(currFilePath + m_ExcpLogFileName.data());
 
         std::unique_lock<std::mutex> fileLock(m_excpFileMtx);
-        std::ofstream excpFile(filePathObj, std::ios::app | std::ios::binary);
-        if (excpFile.is_open())
+        std::string text;
+        for (const auto& excp : m_excpPtrVec)
         {
-            for (const auto& excp : m_excpPtrVec)
+            try
             {
-                try
-                {
-                    if (excp)
-                        std::rethrow_exception(excp);
-                }
-                catch(const std::exception& e)
-                {
-                    excpFile << constructMsg(e);
-                }
+                if (excp)
+                    std::rethrow_exception(excp);
             }
-            excpFile.close();
+            catch(const std::exception& e)
+            {
+                text += constructMsg(e);
+            }
+            catch(...)
+            {
+                // A non-std exception must not escape this (destructor) path, whatever the report file does
+                text += constructMsg(std::runtime_error("unknown (non-std) exception"));
+            }
         }
+        // No symlink at the final component, mode 0640 (LOG-01 / NEW-2); a refused open drops the report as before
+        (void)detail::writeLogFile(filePathObj, detail::OpenMode::Append, text);
         fileLock.unlock();
+    }
+    catch (...)
+    {
+        // The report is lost; there is nowhere left to report that to
     }
 }
 

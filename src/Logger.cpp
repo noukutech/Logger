@@ -3,6 +3,7 @@
 #include "ConsoleOps.hpp"
 
 #include "ENV_VARS.hpp"
+#include "SafeFile.hpp"
 
 #include <iomanip>
 #include <regex>
@@ -107,7 +108,7 @@ using namespace logger;
             std::error_code fileEc;
             if (std::filesystem::exists(target, fileEc) && !std::filesystem::is_regular_file(target, fileEc))
                 break;
-            if (!std::ofstream(target, std::ios::app | std::ios::binary).is_open())
+            if (detail::writeLogFile(target, detail::OpenMode::CreateOnly, {}) != detail::OpenResult::Ok)
                 break;
             pLoggingOps = std::move(pFileOps);
         }
