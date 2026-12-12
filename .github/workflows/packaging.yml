@@ -1,6 +1,6 @@
 name: Packaging
 
-# CMake build, install/export, pkg-config and CPack packages. The makefile CI (ci.yml) is untouched.
+# CMake build, install/export, pkg-config and CPack packages.
 # 64-bit only. Windows is MinGW-w64 static only (no MSVC, no DLL).
 on:
   push:

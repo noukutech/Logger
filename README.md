@@ -70,9 +70,9 @@ This Logger library offers simple logging capabilities, including multiple log l
 ### Prerequisits
 
 - A C++20 compiler and standard library with `<format>` support: GCC 13+ (libstdc++ 13+), or Clang with a `<format>`-capable library (libc++ 17+, or libstdc++ 13+). Tested: Apple clang 21 (libc++), GCC 14 and Clang 18 on Ubuntu 24.04 (libstdc++ 14), and MSYS2 UCRT64 GCC/Clang on Windows
-- make for building the library (make based; `clang++` by default, override with e.g. `make CXX=g++-14`)
-- On macOS, Homebrew include/lib paths are picked up automatically (`brew --prefix`), so Homebrew's `googletest` works on Apple Silicon without extra flags
-- On Windows, build inside an MSYS2 UCRT64 shell with `make`, `mingw-w64-ucrt-x86_64-gcc` (or `-clang`) and `mingw-w64-ucrt-x86_64-gtest` installed
+- CMake 3.20+ and a build tool (Make or Ninja); the compiler is chosen with `-DCMAKE_CXX_COMPILER=...` or `CXX`
+- On macOS with Homebrew, add `-DCMAKE_PREFIX_PATH=$(brew --prefix)` if CMake does not find Homebrew's `googletest`
+- On Windows, build inside an MSYS2 UCRT64 shell with `mingw-w64-ucrt-x86_64-cmake`, `mingw-w64-ucrt-x86_64-ninja`, `mingw-w64-ucrt-x86_64-gcc` (or `-clang`) and `mingw-w64-ucrt-x86_64-gtest` installed, and configure with `-G Ninja`
 - Google Test framework for running tests (optional, but recommended)
 
 Clone the repository:
@@ -82,75 +82,9 @@ git clone https://github.com/noukutech/Logger.git
 cd Logger
 ```
 
-### Build the library and install (manual)
+### Build and install with CMake
 
-Run the following commands to build the library:
-
-```bash
-make clean
-make
-```
-
-> **Note**: The library will be built as a static library by default. You can change the `LIB_TYPE` variable in the `makefile` to `shared` if you want to build it as a shared library.
-> Release build will be created by default. You can change the `BUILD_TYPE` variable in the `makefile` to `debug` if you want to build it as a debug library. `all` target will build both release and debug libraries.
-> By default Tests are not built. You can change the `BUILD_TEST` variable in the `makefile` to `yes` to build the tests.
-> If you want to do this all in one line rather than changing the `makefile`, you can run the following command:
-
-```bash
-make clean; make LIB_TYPE=shared BUILD_TYPE=debug BUILD_TEST=yes
-```
-
-#### Install the library
-
-To install the library, run the following commands from the repository root after building (this is what `./scripts/install_lib.sh` does; adjust the install locations if needed):
-
-```bash
-LIB_DIR="lib"                                  # built libraries
-HEADER_DIR="include"                           # public headers
-INSTALL_LIB_DIR="/usr/local/lib"
-INSTALL_INCLUDE_DIR="/usr/local/include/logger"
-
-# Create target directories if not exist
-sudo mkdir -p "$INSTALL_LIB_DIR"
-sudo mkdir -p "$INSTALL_INCLUDE_DIR"
-
-# Copy library file recursively
-sudo cp -r "$LIB_DIR"/* "$INSTALL_LIB_DIR"
-
-# Copy header files recursively
-sudo cp -r "$HEADER_DIR"/* "$INSTALL_INCLUDE_DIR"
-```
-
-### Build the library and install (automatic)
-
-You can also run the provided script to install the library automatically:
-
-```bash
-./buildNinstall.sh -BUILD_TYPE=release -LIB_TYPE=shared -FILE_LOGGING=yes -LOG_FILE_NAME=IntegrationTesting.log
-```
-
-Where `buildNinstall.sh` is a script that will build the library and install it to the default locations. You can also pass the following options to the script:
-
-- `-BUILD_TYPE`: Set the build type (release or debug). Default is release.
-- `-LIB_TYPE`: Set the library type (static or shared). Default is static.
-- `-FILE_LOGGING`: Enable file logging. Default is no.
-- `-LOG_FILE_NAME`: Set the log file name. There is no default: without it the logger uses console output, even with `-FILE_LOGGING=yes`.
-- `-BUILD_TEST`: Enable building tests. Default is no.
-
-> **Note**: The default installation locations are:
->
-> - Library files: `/usr/local/lib`
-> - Header files: `/usr/local/include/logger`
-
-For more details on the script, you can run
-
-```bash
-./buildNinstall.sh -h
-```
-
-### Build with CMake / install as a package
-
-CMake (3.20+) is an additional way to build and consume Logger; the makefile flow above is unchanged. No `sudo`, no `PATH` or other environment variables are needed.
+CMake (3.20+) is the only supported build. No `sudo`, no `PATH` or other environment variables are needed. The old `makefile`, `buildNinstall.sh` and `scripts/install_lib.sh` were removed; use the options below instead.
 
 ```bash
 cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release   # add -DBUILD_SHARED_LIBS=ON for a shared library
@@ -176,7 +110,7 @@ c++ app.cpp $(pkg-config --cflags --libs --static logger)   # one-liner needs a 
 # shared build: also add -Wl,-rpath,"$HOME/logger/lib" at link time, or set LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS) when running
 ```
 
-File logging is chosen at build time, like `buildNinstall.sh`: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
+File logging is chosen at build time: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
 
 **Packages** (run in the build directory after a Release build; `cpack` has no `sudo` step):
 
@@ -192,11 +126,7 @@ Limits: prebuilt binaries are tied to the OS, architecture and compiler/standard
 
 You can configure the logger by modifying the `Logger.hpp` file or by passing configuration options during build and installation. The logger supports various configuration options such as cconsole logging/file logging, log file name (if file logging is enabled), max log file size, msg format, and more.
 
-Please refer to buildNinstall.sh script for more details on the available configuration options or alternatively run
-
-```bash
-./buildNinstall.sh -h
-```
+The options are the `LOGGER_*` CMake cache variables (`LOGGER_FILE_LOGGING`, `LOGGER_LOG_FILE_NAME`, `LOGGER_LOG_FILE_PATH`, `LOGGER_FILE_SIZE`, `LOGGER_LOG_FILE_EXTN`, `LOGGER_BUILD_TESTS`, `LOGGER_WARNINGS_AS_ERRORS`); see "Build and install with CMake" above or run `cmake -LH` in a build directory.
 
 ## Usages
 
@@ -260,22 +190,24 @@ TEST_F(LoggerTest, testLogEntryExitWithMsg)
 
 ## Tests
 
-The library is having numerous unit test cases which uses `Google Unit test framework`. If you have built the test app too while building then you can run the test cases
-by running following command:
+The library has numerous unit tests that use the `Google Test` framework. Build and run them with CMake:
 
 ```bash
-./bin/TestLogger_d --gtest_shuffle --gtest_repeat=3
+cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Debug -DLOGGER_BUILD_TESTS=ON   # Debug defines DEBUG, which several tests need
+cmake --build build-test
+./build-test/logger_tests --gtest_shuffle --gtest_repeat=3
+ctest --test-dir build-test --output-on-failure
 ```
 
 - `--gtest_shuffle` Shuffles the test cases in each iteration (optional)
 - `--gtest_repeat=3` Repeats the test cases at least 3 times (optional)
 
-Sanitizer builds: pass the flags through `CXX` and use separate output directories so objects are never reused across variants:
+Sanitizer builds: pass the flags through `CMAKE_CXX_FLAGS` and use a separate build directory per variant:
 
 ```bash
-make OBJ_DIR=build/tsan/obj LIB_DIR=build/tsan/lib BIN_DIR=build/tsan/bin TEST_OBJ_DIR=build/tsan/obj/test \
-     CXX="clang++ -fsanitize=thread" BUILD_TYPE=debug BUILD_TEST=yes
-./build/tsan/bin/TestLogger_d --gtest_shuffle --gtest_repeat=5
+cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug -DLOGGER_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-fsanitize=thread"
+cmake --build build/tsan
+./build/tsan/logger_tests --gtest_shuffle --gtest_repeat=5
 ```
 
 `tests/fatal_flush_check.sh [compiler]` (run from the repo root) builds small file-logging programs and checks that `LOG_FATAL`/`LOG_ASSERT` records reach the log file before the process aborts or exits. The gtest death tests cannot observe this because they log to the console.
@@ -304,12 +236,10 @@ All the important methods are virtual in nature so that can be easily extended.
 > `writeToOutStreamObject`) changed from a fixed 4 KiB array to `std::string`. Any class that
 > overrides `writeToOutStreamObject` must read each element with `c_str()` (a chunk still ends at its
 > first `'\0'`). **Upgrading from an earlier, unversioned build requires rebuilding and relinking every
-> consumer and every custom sink against the matching headers before running it with 0.2**, for both
-> installation paths. The CMake build gives the shared library a `0.2` soname, which protects consumers
-> linked against 0.2 from a later incompatible library; it does not protect binaries linked against an
-> earlier build, which may still resolve the unversioned `liblogger.so`. The `makefile` /
-> `buildNinstall.sh` shared build installs an unversioned `liblogger.so` and has no such protection at all.
-> Do not mix old and new headers or binaries.
+> consumer and every custom sink against the matching headers before running it with 0.2.** The CMake
+> build gives the shared library a `0.2` soname, which protects consumers linked against 0.2 from a later
+> incompatible library; it does not protect binaries linked against an earlier build, which may still
+> resolve the unversioned `liblogger.so`. Do not mix old and new headers or binaries.
 
 ## Bonus
 

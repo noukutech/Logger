@@ -41,8 +41,15 @@ jobs:
             tsan)   SAN="-fsanitize=thread" ;;
             *)      SAN="" ;;
           esac
-          LIB=static; [ "${{ matrix.variant }}" = shared ] && LIB=shared
-          make CXX="${{ matrix.cxx }} $SAN" BUILD_TYPE=all BUILD_TEST=yes LIB_TYPE=$LIB -j4
+          SHARED=OFF; [ "${{ matrix.variant }}" = shared ] && SHARED=ON
+          for cfg in Release Debug; do
+            cmake -S . -B "build-$cfg" -DCMAKE_BUILD_TYPE=$cfg -DCMAKE_CXX_COMPILER="${{ matrix.cxx }}" \
+              -DCMAKE_CXX_FLAGS="$SAN" -DBUILD_SHARED_LIBS=$SHARED \
+              -DLOGGER_BUILD_TESTS=ON -DLOGGER_WARNINGS_AS_ERRORS=ON ${CMAKE_PREFIX_PATH:+-DCMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH}
+            cmake --build "build-$cfg" -j4
+          done
+        env:
+          CMAKE_PREFIX_PATH: ${{ runner.os == 'macOS' && '/opt/homebrew:/usr/local' || '' }}
 
       - name: Test (release + debug, shuffled x10)
         shell: bash
@@ -56,8 +63,8 @@ jobs:
           # Homebrew's gtest is not ASan-instrumented, so libc++ container annotations report
           # false container-overflows inside gtest itself (seen in GTestIsInitialized)
           if [ "${{ runner.os }}" = macOS ]; then export ASAN_OPTIONS="$ASAN_OPTIONS:detect_container_overflow=0"; fi
-          ./bin/TestLogger   --gtest_shuffle --gtest_repeat=10
-          ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=10
+          ./build-Release/logger_tests --gtest_shuffle --gtest_repeat=10
+          ./build-Debug/logger_tests   --gtest_shuffle --gtest_repeat=10
 
       - name: File-backed fatal/assert flush check
         if: matrix.variant == 'plain'
@@ -95,13 +102,19 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            make
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-gtest
       - name: Build
-        run: make CXX=${{ matrix.cxx }} BUILD_TYPE=all BUILD_TEST=yes -j4
+        run: |
+          for cfg in Release Debug; do
+            cmake -S . -B "build-$cfg" -G Ninja -DCMAKE_BUILD_TYPE=$cfg -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+              -DLOGGER_BUILD_TESTS=ON -DLOGGER_WARNINGS_AS_ERRORS=ON
+            cmake --build "build-$cfg"
+          done
       - name: Test (release + debug, shuffled x10)
         run: |
-          ./bin/TestLogger   --gtest_shuffle --gtest_repeat=10
-          ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=10
+          ./build-Release/logger_tests --gtest_shuffle --gtest_repeat=10
+          ./build-Debug/logger_tests   --gtest_shuffle --gtest_repeat=10
