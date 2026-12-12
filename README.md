@@ -300,6 +300,15 @@ The generated `.html` files will be under `docs` folder which also contains a ru
 If you want different level/style of logging you can easily extend the code by deriving your own classes from FileOps and/or ConsoleOps.
 All the important methods are virtual in nature so that can be easily extended.
 
+> **Upgrading to 0.2:** the element type of the sink queue (`BufferQ`, used by the virtual
+> `writeToOutStreamObject`) changed from a fixed 4 KiB array to `std::string`. This is a source and
+> binary change for any class that overrides `writeToOutStreamObject`: read each element with
+> `c_str()` (a chunk still ends at its first `'\0'`) and rebuild against the matching headers.
+> Rebuild every consumer of a shared library too. The CMake build gives the shared library a
+> `0.2` soname so older binaries refuse to bind to it; the `makefile` / `buildNinstall.sh` shared build
+> installs an unversioned `liblogger.so`, so an in-place upgrade there is not protected: rebuild all
+> consumers and custom sinks, and do not mix old and new headers.
+
 ## Bonus
 
 Apprat from easy to use logging macros this library also provides three handy classes namely
