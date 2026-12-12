@@ -544,10 +544,16 @@ std::string FileOps::nextArchiveName(const std::string& archivePrefix, const std
         if (order && order->first == wanted->first)
             highest = std::max(highest.value_or(0), order->second);
     }
-    // An incomplete scan could pick a name that already exists and make rename() replace that archive
-    if (ec)
-        throw std::runtime_error("Cannot list " + m_FilePathObj.parent_path().string() + " to name the rotated file: " + ec.message());
     std::string chosen = plain;
+    if (ec)
+    {
+        // The directory cannot be listed (e.g. write+search but no read permission): probe candidate names
+        // directly, first free one wins, as before pruning existed. Pruning cannot list either, so order
+        // does not matter here, and no existing archive can be replaced.
+        for (std::uint64_t n = 1; std::filesystem::exists(std::filesystem::symlink_status(m_FilePathObj.parent_path() / chosen, ec)); ++n)
+            chosen = baseName + "_" + std::to_string(n) + extension;
+        return chosen;
+    }
     if (highest)
     {
         if (*highest >= 999999999999999999ULL)
