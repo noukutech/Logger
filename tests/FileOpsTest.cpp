@@ -37,6 +37,7 @@
 #include "../src/ArchiveDir.hpp"   // internal helper under test
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <fcntl.h>
 #endif
 
 #include <bitset>
@@ -1246,6 +1247,43 @@ TEST(FileOpsArchiveTest, pinnedArchiveDirectoryIgnoresASwappedPath)
     EXPECT_EQ("must survive", slurpFile(outside / "app_01012000_000000.log")) << "pruning followed the swapped path";
     EXPECT_FALSE(std::filesystem::exists(ad.dir / "moved" / "app_01012000_000000.log")) << "the oldest archive was not pruned through the handle";
     EXPECT_TRUE(std::filesystem::exists(ad.dir / "moved" / "app_01012001_000000.log"));
+}
+
+// Neither listing nor a refused open may leak descriptors, and the pinned descriptor is close-on-exec.
+TEST(FileOpsArchiveTest, archiveDirectoryHandlingDoesNotLeakDescriptors)
+{
+    ArchiveDir ad;
+    std::filesystem::create_directories(ad.archiveDir());
+    { std::ofstream(ad.archiveDir() / "app_01012000_000000.log") << "x"; }
+    const auto openFds = []
+    {
+        int n = 0;
+        for (int fd = 0; fd < 1024; ++fd)
+            if (::fcntl(fd, F_GETFD) != -1)
+                ++n;
+        return n;
+    };
+    const int before = openFds();
+    {
+        std::string error;
+        auto handle = logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error);
+        ASSERT_TRUE(handle.has_value()) << error;
+        for (int i = 0; i < 300; ++i)
+        {
+            std::error_code ec;
+            EXPECT_EQ(1u, handle->names(ec).size());
+        }
+        EXPECT_EQ(before + 1, openFds()) << "listing left a descriptor open";
+    }
+    EXPECT_EQ(before, openFds()) << "the handle did not close its descriptor";
+
+    ::chmod(ad.archiveDir().c_str(), 0777);   // refused after the open: the descriptor must still be closed
+    for (int i = 0; i < 300; ++i)
+    {
+        std::string error;
+        EXPECT_FALSE(logger::detail::ArchiveDir::openPinned(ad.archiveDir(), error).has_value());
+    }
+    EXPECT_EQ(before, openFds()) << "a refused open leaked descriptors";
 }
 #endif
 

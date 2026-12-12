@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -42,23 +43,23 @@ namespace logger::detail
             {
                 std::error_code ec;
 #ifndef _WIN32
+                // The owning object exists before the descriptor does, so nothing that can throw (the path copy,
+                // the error strings) runs while a descriptor is held without an owner.
+                ArchiveDir handle(dir);
                 (void)::mkdir(dir.c_str(), 0750);   // an existing directory is fine; anything else is caught below
-                const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                if (fd < 0)
+                handle.m_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (handle.m_fd < 0)
                 {
                     error = "Archive directory is missing, not a directory or a symlink: " + dir.string();
                     return std::nullopt;
                 }
                 // Refuse a directory someone else owns or that others can write to: they could add or swap entries
                 struct stat st{};
-                if (::fstat(fd, &st) != 0 || st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+                if (::fstat(handle.m_fd, &st) != 0 || st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
                 {
-                    ::close(fd);
                     error = "Archive directory is not owned by this user or is writable by others: " + dir.string();
-                    return std::nullopt;
+                    return std::nullopt;   // handle closes the descriptor
                 }
-                ArchiveDir handle(dir);
-                handle.m_fd = fd;
                 return handle;
 #else
                 std::filesystem::create_directory(dir, ec);
@@ -99,18 +100,25 @@ namespace logger::detail
 #ifndef _WIN32
                 if (m_fd >= 0)
                 {
-                    const int copy = ::dup(m_fd);
-                    DIR* dir = copy >= 0 ? ::fdopendir(copy) : nullptr;
-                    if (!dir)
+                    // Close-on-exec duplicate in one step (plain dup() would clear the flag), owned by the stream
+                    // as soon as fdopendir succeeds, so an exception while collecting names cannot leak it.
+                    const int copy = ::fcntl(m_fd, F_DUPFD_CLOEXEC, 0);
+                    if (copy < 0)
                     {
-                        if (copy >= 0)
-                            ::close(copy);
                         ec = std::error_code(errno, std::generic_category());
                         return out;
                     }
-                    ::rewinddir(dir);
+                    std::unique_ptr<DIR, int (*)(DIR*)> dir(::fdopendir(copy), &::closedir);   // closing it closes the duplicate
+                    if (!dir)
+                    {
+                        const int err = errno;
+                        ::close(copy);
+                        ec = std::error_code(err, std::generic_category());
+                        return out;
+                    }
+                    ::rewinddir(dir.get());
                     errno = 0;
-                    while (const dirent* entry = ::readdir(dir))
+                    while (const dirent* entry = ::readdir(dir.get()))
                     {
                         const std::string name = entry->d_name;
                         if (name != "." && name != "..")
@@ -118,7 +126,6 @@ namespace logger::detail
                     }
                     if (errno != 0)
                         ec = std::error_code(errno, std::generic_category());
-                    ::closedir(dir);   // also closes the duplicate
                     return out;
                 }
 #endif
