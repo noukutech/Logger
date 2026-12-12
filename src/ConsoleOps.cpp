@@ -77,24 +77,24 @@ void ConsoleOps::writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr&
         {
             while (!dataQueue.empty())
             {
-                auto data = dataQueue.front();
+                auto data = std::move(dataQueue.front());
                 dataQueue.pop();
                 if (m_testing && m_testStringStream.good()) // If testing mode is ON, write to the test string stream
                 {
-                    m_testStringStream << data.data() << std::endl;
+                    m_testStringStream << data.c_str() << std::endl;
                     if (!m_testStringStream.good()) // If writing to the test string stream fails, set the error message
                     {
                         std::ostringstream osstr;
                         osstr << "WRITING_ERROR : [";
                         osstr << std::this_thread::get_id();
-                        osstr << "]: to test stringstream for data" << "[" << data.data() << "]";
+                        osstr << "]: to test stringstream for data" << "[" << data.c_str() << "]";
                         if (osstr.good())
                             errMsg = osstr.str();
                     }
                 }
                 else
                 {
-                    outStream << data.data() << std::endl;
+                    outStream << data.c_str() << std::endl;
                     outStream.flush();
                     // With the default exception mask a failed write only sets badbit; report it
                     if (!outStream.good() && errMsg.empty())

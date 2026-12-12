@@ -278,6 +278,22 @@ TEST_F(ConsoleOpsTest, testWriteToConsole)
     testObj.setTestingModeOff();
 }
 
+// Pins what the console sink emits for a chunk with an embedded NUL: the chunk ends at the NUL and
+// the next chunk still starts at byte bufferSize - 1 of the record.
+TEST_F(ConsoleOpsTest, embeddedNulEndsItsChunkAndNextChunkStartsAtBoundary)
+{
+    std::string rec(100, 'a');
+    rec.push_back('\0');
+    rec.append(5000, 'b');   // chunk 0 = 100 'a', NUL, text the NUL hides; chunk 1 = bytes from 4096 on
+    ConsoleOpsTestClass testObj;
+    testObj.setTestingModeOn();
+    testObj.write(std::string_view(rec));
+    testObj.flush();
+    const auto expected = std::string(100, 'a') + "\n" + std::string(rec.size() - (bufferSize - 1), 'b') + "\n";
+    EXPECT_EQ(expected, testObj.getTestStringStreamFromConsole().str());
+    testObj.setTestingModeOff();
+}
+
 TEST_F(ConsoleOpsTest, testWriteToConsoleInLoop)
 {
     std::uintmax_t maxTextSize = 255;

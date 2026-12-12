@@ -104,20 +104,16 @@ void LoggingOps::stopWatcher()
 
 namespace
 {
-    // Split a record into null-terminated chunks; the last byte of every chunk is reserved for '\0'.
+    // Split a record into chunks of at most bufferSize - 1 bytes, each stored in an exactly sized string.
     // `onPushed` runs after each chunk is stored, so a throw on a later chunk leaves every
     // already-stored chunk accounted for.
     template<typename OnPushed>
     void appendChunks(BufferQ& queue, const std::string_view data, OnPushed onPushed)
     {
         constexpr size_t chunkSize = bufferSize - 1;
-        std::array<char, bufferSize> dataRecord{};
         for (size_t pos = 0; pos < data.size(); pos += chunkSize)
         {
-            const auto chunk = data.substr(pos, chunkSize);
-            std::copy(chunk.begin(), chunk.end(), dataRecord.begin());
-            std::fill(dataRecord.begin() + chunk.size(), dataRecord.end(), '\0');
-            queue.push(dataRecord);
+            queue.emplace(data.substr(pos, chunkSize));
             onPushed();
         }
     }

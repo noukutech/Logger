@@ -387,6 +387,26 @@ TEST_F(FileOpsTests, testReadWrite)
     ASSERT_TRUE(file.deleteFile());
 }
 
+// Same contract through the file sink: bytes on disk stop at the NUL, next chunk starts at byte 4096.
+TEST_F(FileOpsTests, embeddedNulEndsItsChunkAndNextChunkStartsAtBoundary)
+{
+    auto fileName = generateRandomFileName();
+    FileOps file(1024 * 1000, fileName);
+    std::string rec(100, 'a');
+    rec.push_back('\0');
+    rec.append(5000, 'b');   // chunk 0 = 100 'a', NUL, text the NUL hides; chunk 1 = bytes from 4096 on
+    file.write(std::string_view(rec));
+    file.flush();
+    ASSERT_TRUE(file.fileExists());
+    file.readFile();
+    auto contents = file.getFileContent();
+    ASSERT_EQ(2u, contents.size());
+    EXPECT_EQ(std::string(100, 'a'), contents.front());
+    contents.pop();
+    EXPECT_EQ(std::string(rec.size() - (bufferSize - 1), 'b'), contents.front());
+    ASSERT_TRUE(file.deleteFile());
+}
+
 TEST_F(FileOpsTests, testAppendFile)
 {
     std::uintmax_t maxFileSize = 1024 * 1000;
