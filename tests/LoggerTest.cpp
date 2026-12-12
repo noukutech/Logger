@@ -15,15 +15,36 @@
 
 using namespace logger;
 
+// True when the library was built with the file sink; sink-output assertions need the console sink.
+static bool fileSinkActive()
+{
+    return nullptr != dynamic_cast<FileOps*>(&logger::loggingOps);
+}
+
+// Captures stdout for one test body. Scoped (not fixture-wide) so death-test children, which
+// rerun fixture SetUp but abort before TearDown, never open a capture file.
+class SinkCapture
+{
+    public:
+        SinkCapture() { testing::internal::CaptureStdout(); }
+        ~SinkCapture() { (void)drain(); (void)testing::internal::GetCapturedStdout(); }
+        SinkCapture(const SinkCapture&) = delete;
+        SinkCapture& operator=(const SinkCapture&) = delete;
+        // Everything the console sink wrote since the last call; capture is then restarted.
+        static std::string drain()
+        {
+            logger::loggingOps.flush();
+            auto out = testing::internal::GetCapturedStdout();
+            testing::internal::CaptureStdout();
+            return out;
+        }
+};
+
+#define SKIP_IF_FILE_SINK() do { if (fileSinkActive()) GTEST_SKIP() << "asserts console sink output"; } while (0)
+
 // Everything the console sink wrote since the last call; capture is then restarted.
 // The sink is flushed first so records from other threads are included.
-static std::string drainSinkOutput()
-{
-    logger::loggingOps.flush();
-    auto out = testing::internal::GetCapturedStdout();
-    testing::internal::CaptureStdout();
-    return out;
-}
+static std::string drainSinkOutput() { return SinkCapture::drain(); }
 
 // A formatter that logs while it is being formatted (nested log call on the same thread).
 struct NestedLogger { int v; };
@@ -45,8 +66,6 @@ struct LogsOnDestroy
 class LoggerTest : public CommonTestDataGenerator
 {
     protected:
-        void SetUp() override { testing::internal::CaptureStdout(); }
-        void TearDown() override { (void)drainSinkOutput(); (void)testing::internal::GetCapturedStdout(); }
 
     public:
         std::vector<std::string_view> logTypeStringVec = 
@@ -198,6 +217,8 @@ TEST_F(LoggerTest, testLogTypeEnumToString)
 
 TEST_F(LoggerTest, testLogList)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::uintmax_t maxTextSize = 10;
     std::vector<std::string> dataVec;
     std::list<std::string> dataList;
@@ -246,6 +267,8 @@ TEST_F(LoggerTest, testFatalError)
 
 TEST_F(LoggerTest, testLogEntryExit)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     LOG_ENTRY();
     testLoggedData(LOG_TYPE::LOG_INFO, __PRETTY_FUNCTION__, FORWARD_ANGLES);
@@ -256,6 +279,8 @@ TEST_F(LoggerTest, testLogEntryExit)
 
 TEST_F(LoggerTest, testLogEntryExitDebug)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
 #endif
@@ -272,6 +297,8 @@ TEST_F(LoggerTest, testLogEntryExitDebug)
 
 TEST_F(LoggerTest, testLogEntryExitWithMsg)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_INFO);
     LOG_ENTRY("Entering now {} with LOG_TYPE as {:#08x} and log marker as {}", 
@@ -286,6 +313,8 @@ TEST_F(LoggerTest, testLogEntryExitWithMsg)
 
 TEST_F(LoggerTest, testLogEntryExitWithMsgDebugMode)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
 #endif
@@ -306,6 +335,8 @@ TEST_F(LoggerTest, testLogEntryExitWithMsgDebugMode)
 
 TEST_F(LoggerTest, testLogWarning)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_WARN);
     LOG_WARN("Going to exit {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -316,6 +347,8 @@ TEST_F(LoggerTest, testLogWarning)
 
 TEST_F(LoggerTest, testLogInfo)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_INFO);
     LOG_INFO("In {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -326,6 +359,8 @@ TEST_F(LoggerTest, testLogInfo)
 
 TEST_F(LoggerTest, testLogError)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_ERR);
     LOG_ERR("No error to exit {} with LOG_TYPE as {:#08x} and log marker as {}",
@@ -336,6 +371,8 @@ TEST_F(LoggerTest, testLogError)
 
 TEST_F(LoggerTest, testLogImp)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_IMP);
     LOG_IMP("It should be working for {} as well with LOG_TYPE as {:#08x} and log marker as {}",
@@ -346,6 +383,8 @@ TEST_F(LoggerTest, testLogImp)
 
 TEST_F(LoggerTest, testLogDbg)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
 #if defined (DEBUG) || defined (__DEBUG__)
     std::cout << std::endl; // Put a line break so that the printed log msg can be seen clearly
     auto logType = static_cast<std::underlying_type_t<LOG_TYPE>>(LOG_TYPE::LOG_DBG);
@@ -482,6 +521,8 @@ TEST(LoggerConversionTest, malformedQuotedFormatKeptVerbatim)
 // overwrote the outer record's prefix and body.
 TEST_F(LoggerTest, nestedLogCallKeepsOuterRecordIntact)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     (void)drainSinkOutput();
     LOG_INFO("OUTER-BODY {}", NestedLogger{7});
     std::istringstream lines(drainSinkOutput());
@@ -500,6 +541,8 @@ TEST_F(LoggerTest, nestedLogCallKeepsOuterRecordIntact)
 // Regression: a worker's thread-local destructor may log after other thread-locals are gone.
 TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
 {
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
     (void)drainSinkOutput();
     std::thread worker([]
     {
