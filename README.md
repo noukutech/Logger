@@ -19,7 +19,7 @@ A lightweight, efficient, and easy-to-use logging utility library for C++ projec
 
 ## Overview
 
-This Logger library offers simple logging capabilities, including multiple log levels, formatted output, and timestamping. It is designed to be lightweight, performant, and straightforward to integrate into any C++ project (min version C++-20) without complicated setup or heavy dependencies. Supported platforms (64-bit only): macOS (arm64, x86_64), Linux (x86_64, arm64) and Windows (x86_64, via MinGW-w64 under MSYS2 UCRT64; MSVC is not supported because the build is a GNU makefile).
+This Logger library offers simple logging capabilities, including multiple log levels, formatted output, and timestamping. It is designed to be lightweight, performant, and straightforward to integrate into any C++ project (min version C++-20) without complicated setup or heavy dependencies. Supported platforms (64-bit only): macOS (arm64, x86_64), Linux (x86_64, arm64) and Windows (x86_64, via MinGW-w64 under MSYS2 UCRT64; static libraries only; MSVC and DLL builds are not supported).
 
 ## Features
 
@@ -110,7 +110,7 @@ c++ app.cpp $(pkg-config --cflags --libs --static logger)   # one-liner needs a 
 # shared build: also add -Wl,-rpath,"$HOME/logger/lib" at link time, or set LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS) when running
 ```
 
-File logging is chosen at build time: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
+File logging is chosen at build time. If `LOGGER_FILE_SIZE` is not set the maximum log file size is 1,024,000 bytes; the removed `buildNinstall.sh` defaulted to `10MB`, so pass `-DLOGGER_FILE_SIZE=10MB` to keep that rotation threshold: `-DLOGGER_FILE_LOGGING=ON -DLOGGER_LOG_FILE_NAME=app -DLOGGER_LOG_FILE_PATH=/var/log/app -DLOGGER_FILE_SIZE=10MB -DLOGGER_LOG_FILE_EXTN=log`.
 
 **Packages** (run in the build directory after a Release build; `cpack` has no `sudo` step):
 

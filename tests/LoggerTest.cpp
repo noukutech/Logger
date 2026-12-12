@@ -1,6 +1,6 @@
-//leaks --atExit --list -- ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=3 --gtest_filter="LoggerTest.*"
-//leaks --atExit --list -- ./bin/TestLogger_d --gtest_shuffle --gtest_repeat=3 --gtest_filter=LoggerTest.testForStdFunctionObject
-//valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes --verbose --log-file=valgrind.log ./bin/TestLogger_d
+//leaks --atExit --list -- ./build-test/logger_tests --gtest_shuffle --gtest_repeat=3 --gtest_filter="LoggerTest.*"
+//leaks --atExit --list -- ./build-test/logger_tests --gtest_shuffle --gtest_repeat=3 --gtest_filter=LoggerTest.testForStdFunctionObject
+//valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes --verbose --log-file=valgrind.log ./build-test/logger_tests
 
 #include "CommonFunc.hpp"
 #include "Logger.hpp"
