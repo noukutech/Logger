@@ -215,7 +215,7 @@ void Logger::populatePrerequisitFileds()
                     << " at LN:"
                     << m_lineNo
                     << ", for [CONDITION: "
-                    << assertionCond << "]"
+                    << escapeControlChars(assertionCond) << "]"
                     << " evaluating to FALSE. ";
     }
 }
@@ -273,6 +273,30 @@ void Logger::constructLogMsgPrefixSecondPart()
     m_logStream << ONE_SPACE;   // Last space before next part begins
 }
 
+std::string Logger::escapeControlChars(const std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    constexpr char hex[] = "0123456789abcdef";
+    for (const char ch : text)
+    {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c == '\n')
+            out += "\\n";
+        else if (c == '\r')
+            out += "\\r";
+        else if ((c < 0x20 && c != '\t') || c == 0x7f)
+        {
+            out += "\\x";
+            out += hex[c >> 4];
+            out += hex[c & 0x0f];
+        }
+        else
+            out += ch;
+    }
+    return out;
+}
+
 void Logger::vlog(const std::string_view formatStr, std::format_args args)
 {
     populatePrerequisitFileds();
@@ -286,7 +310,7 @@ void Logger::vlog(const std::string_view formatStr, std::format_args args)
         // A malformed format string must not throw out of the logging API (and skip LOG_FATAL's abort).
         // Written verbatim: the quote stripping below is only for successfully formatted macro output.
         std::lock_guard<std::mutex> dataStreamLock(m_logStrmMtx);
-        m_logStream << formatStr << " [format error: " << e.what() << "]";
+        m_logStream << escapeControlChars(formatStr) << " [format error: " << escapeControlChars(e.what()) << "]";
         return;
     }
     // Remove any "\"" from the formed string, might have been left, due to
@@ -300,8 +324,9 @@ void Logger::vlog(const std::string_view formatStr, std::format_args args)
             logMsg = logMsg.substr(logMsg.find_first_of(DOUBLE_QUOTES) + 1, 
                     logMsg.find_last_of(DOUBLE_QUOTES) - 1);
     }
+    // Escape after the quote stripping above, which works on the formatted text as is
     std::lock_guard<std::mutex> dataStreamLock(m_logStrmMtx);
-    m_logStream << logMsg;
+    m_logStream << escapeControlChars(logMsg);
 }
 
 void Logger::extractClassAndFuncName(std::string& className, std::string& funcName) noexcept

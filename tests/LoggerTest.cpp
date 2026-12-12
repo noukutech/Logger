@@ -555,3 +555,52 @@ TEST_F(LoggerTest, logFromThreadLocalDestructorOnWorker)
     EXPECT_NE(std::string::npos, out.find("worker body"));
     EXPECT_NE(std::string::npos, out.find("DTOR-BODY"));
 }
+
+
+// LOG-02: caller text must not forge records, truncate at NUL, or reach the sink with raw escapes.
+TEST(LoggerEscapeTest, escapeControlCharsMapsEveryUnsafeByte)
+{
+    EXPECT_EQ("a\\nb", Logger::escapeControlChars("a\nb"));
+    EXPECT_EQ("a\\rb", Logger::escapeControlChars("a\rb"));
+    EXPECT_EQ("a\\x00b", Logger::escapeControlChars(std::string_view("a\0b", 3)));
+    EXPECT_EQ("\\x1b[31m", Logger::escapeControlChars("\x1b[31m"));
+    EXPECT_EQ("\\x7f", Logger::escapeControlChars("\x7f"));
+    EXPECT_EQ("a\tb", Logger::escapeControlChars("a\tb"));                 // TAB stays
+    EXPECT_EQ("h\xc3\xa9llo", Logger::escapeControlChars("h\xc3\xa9llo"));  // UTF-8 stays
+    EXPECT_EQ("plain text", Logger::escapeControlChars("plain text"));
+    EXPECT_EQ("", Logger::escapeControlChars(""));
+}
+
+TEST_F(LoggerTest, forgedNewlineStaysOnOneLine)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    LOG_INFO("{}", std::string("user=bob\n|20991231_235959|ERR> [ : fake] FORGED RECORD"));
+    const auto out = drainSinkOutput();
+    EXPECT_EQ(1, std::count(out.begin(), out.end(), '\n'));   // only the sink's own line end
+    EXPECT_NE(std::string::npos, out.find("user=bob\\n|20991231"));
+}
+
+TEST_F(LoggerTest, embeddedNulAndEscapeAreNotLostOrRaw)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    LOG_INFO("{}", std::string("before\0after\x1b[31mred", 20));
+    const auto out = drainSinkOutput();
+    EXPECT_NE(std::string::npos, out.find("before\\x00after\\x1b[31mred"));
+    EXPECT_EQ(std::string::npos, out.find('\x1b'));
+}
+
+TEST_F(LoggerTest, logListItemsAreEscaped)
+{
+    SKIP_IF_FILE_SINK();
+    SinkCapture capture;
+    (void)drainSinkOutput();
+    std::vector<std::string> items{"ok", "evil\nSECOND LINE"};
+    LOG_LIST(items, "items {}", items.size());
+    const auto out = drainSinkOutput();
+    EXPECT_NE(std::string::npos, out.find("evil\\nSECOND LINE"));
+    EXPECT_EQ(std::string::npos, out.find("\nSECOND LINE"));
+}
