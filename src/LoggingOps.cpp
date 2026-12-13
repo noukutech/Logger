@@ -176,36 +176,38 @@ void LoggingOps::push(const std::string_view data)
     std::exception_ptr pushFailure = nullptr;
     {
         std::unique_lock<std::mutex> lock(m_DataRecordsMtx);
-        // Admission closes as soon as shutdown starts, so steady producers cannot keep the watcher from exiting
-        if (m_shutAndExit)
+        // Admission is decided on every pass, including after a wake-up that freed space: shutdown closes it, so steady
+        // producers cannot keep the watcher from exiting and a blocked producer cannot enqueue behind an exited watcher.
+        // The limits are re-read each time, so a producer waiting under Block follows a later setQueueLimits()
+        // (a raised bound, a switch to DropNewest, a smaller bound the record can no longer meet).
+        for (;;)
         {
-            addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
-            return;
-        }
-        // Bounded queue. Every wake-up re-reads the limits, so a producer waiting under Block follows a later
-        // setQueueLimits() (a raised bound, a switch to DropNewest, a smaller bound the record can no longer meet).
-        while (m_maxQueuedBytes != 0 && m_queuedBytes + data.size() > m_maxQueuedBytes)
-        {
+            if (m_shutAndExit)
+            {
+                addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
+                return;
+            }
+            if (m_maxQueuedBytes == 0 || m_queuedBytes + data.size() <= m_maxQueuedBytes)
+                break;
             // A record larger than the whole bound can never fit; waiting would never end, so it is dropped under either policy
             if (data.size() > m_maxQueuedBytes)
             {
                 ++m_recordsDropped;
                 return;
             }
-            if (m_shutAndExit)
-            {
-                addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
-                return;
-            }
-            m_dataReady = true;   // the queue is full: make the watcher drain it (it is otherwise only woken at 256 records)
+            // The queue is full: make the watcher drain it (it is otherwise only woken at 256 records). Notify only on
+            // the false->true change, or blocked producers would wake each other in a loop for as long as the writer stalls.
+            const bool wakeWatcher = !m_dataReady.exchange(true);
             if (m_overflowPolicy == OverflowPolicy::DropNewest)
             {
                 ++m_recordsDropped;
                 lock.unlock();
-                m_DataRecordsCv.notify_all();
+                if (wakeWatcher)
+                    m_DataRecordsCv.notify_all();
                 return;
             }
-            m_DataRecordsCv.notify_all();
+            if (wakeWatcher)
+                m_DataRecordsCv.notify_all();
             m_DataRecordsCv.wait(lock);
         }
         try

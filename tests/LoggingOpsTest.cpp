@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -396,6 +397,19 @@ TEST(TerminalRecordTest, olderBatchFailureDoesNotMarkTerminalRecordFailed)
     EXPECT_TRUE(persistTerminalRecord(sink, "terminal-record"));
     EXPECT_EQ(1u, sink.terminalWrites.load());
     EXPECT_GT(sink.failureCount(), 0u);   // the older batch did fail
+}
+
+// The record cap bounds the sink write; the emergency stderr copy of a record the sink could not store stays whole.
+TEST(TerminalRecordTest, failedTerminalWriteWithTheRecordCapStillCopiesTheWholeRecordToStderr)
+{
+    ContentFailSink sink(/*failAll=*/true);
+    QueueLimits l;
+    l.maxRecordBytes = 20;
+    sink.setQueueLimits(l);
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(persistTerminalRecord(sink, "terminal-" + std::string(100, 'z')));
+    const auto err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(std::string::npos, err.find(std::string(100, 'z'))) << "the stderr copy was cut by the record cap";
 }
 
 TEST(TerminalRecordTest, failedTerminalWriteIsReported)
@@ -867,6 +881,66 @@ TEST(LoggingOpsBoundTest, concurrentSettersPublishOneCompleteConfigurationAtATim
     stop = true;
     reader.join();
     EXPECT_EQ(0, mixed.load()) << "a reader saw a mix of two configurations";
+}
+
+namespace
+{
+    // GatedSink that can start shutdown and lift the bound in one critical section
+    class ShutGate : public QuietGate
+    {
+        public:
+            void shutdownAndUnbound()
+            {
+                {
+                    std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+                    m_shutAndExit = true;
+                    m_maxQueuedBytes = 0;   // space is "free" and shutdown is set when the producer wakes
+                }
+                m_DataRecordsCv.notify_all();
+            }
+    };
+}
+
+// A blocked producer woken to find free space *and* a shutdown must be rejected, not enqueued behind an exited watcher.
+TEST(LoggingOpsBoundTest, aBlockedProducerWokenByFreedSpaceDuringShutdownIsRejected)
+{
+    ShutGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    std::atomic<int> produced{0};
+    auto producer = std::async(std::launch::async, [&]
+    {
+        for (int i = 0; i < 10; ++i)
+        {
+            sink.write(std::string(40, 'a' + i));
+            ++produced;
+        }
+    });
+    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
+    ASSERT_EQ(4, produced.load());
+    sink.shutdownAndUnbound();
+    ASSERT_EQ(std::future_status::ready, producer.wait_for(10s));
+    sink.release();
+    sink.shutdown();
+    EXPECT_EQ(4u, sink.written.load()) << "records submitted after shutdown started were enqueued";
+}
+
+// Two producers blocked behind a stalled writer must sleep, not wake each other in a loop.
+TEST(LoggingOpsBoundTest, blockedProducersDoNotBurnCpuWhileTheWriterIsStalled)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    auto fill = [&]{ for (int i = 0; i < 10; ++i) sink.write(std::string(40, 'a' + i)); };
+    auto p1 = std::async(std::launch::async, fill);
+    auto p2 = std::async(std::launch::async, fill);
+    std::this_thread::sleep_for(200ms);   // both are blocked behind the gated writer
+    ASSERT_EQ(std::future_status::timeout, p1.wait_for(0ms));
+    const auto cpu0 = std::clock();
+    std::this_thread::sleep_for(600ms);
+    const auto cpuMs = 1000.0 * static_cast<double>(std::clock() - cpu0) / CLOCKS_PER_SEC;
+    EXPECT_LT(cpuMs, 150.0) << "blocked producers spun for " << cpuMs << " ms of CPU in 600 ms";
+    sink.release();
+    EXPECT_EQ(std::future_status::ready, p1.wait_for(10s));
+    EXPECT_EQ(std::future_status::ready, p2.wait_for(10s));
 }
 
 // The record limit applies to the synchronous fatal/assert path too.
