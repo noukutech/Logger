@@ -447,6 +447,8 @@ namespace
                 std::scoped_lock<std::mutex> l(m_DataRecordsMtx);
                 return m_pushedSeq - m_writtenSeq == m_DataRecords.size();
             }
+            std::size_t queuedBytes() { std::scoped_lock<std::mutex> l(m_DataRecordsMtx); return m_queuedBytes; }
+            std::size_t queuedRecords() { std::scoped_lock<std::mutex> l(m_DataRecordsMtx); return m_DataRecords.size(); }
         protected:
             void writeDataTo(const std::string_view data) override { push(data); }
             void writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr&) override
@@ -612,6 +614,8 @@ TEST(LoggingOpsFaultTest, partialPushStillCountsStoredChunks)
     EXPECT_THROW(sink.write(std::string_view(big)), std::bad_alloc);
     t_failAfterChunkAllocs = -1;
     EXPECT_TRUE(sink.accountingConsistent()) << "stored chunks were not counted as accepted";
+    // The chunks stored before the throw are full-size; their bytes must be in the queue's byte count
+    EXPECT_EQ(sink.queuedRecords() * (bufferSize - 1), sink.queuedBytes()) << "stored chunks were not counted in the queued bytes";
 
     sink.write(std::string_view("after-partial-push"));
     sink.flush();
@@ -662,6 +666,48 @@ namespace
             }
     };
 
+    class QuietCounter : public CountingSink
+    {
+        public:
+            ~QuietCounter() override { stopWatcher(); m_recordsDropped = 0; }
+    };
+
+    // Exposes the three configuration fields under the queue mutex
+    class ConfigSink : public LoggingOps
+    {
+        public:
+            ConfigSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~ConfigSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "ConfigSink"; }
+            QueueLimits config()
+            {
+                std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+                return limits(m_maxQueuedBytes, m_maxRecordBytes.load(), m_overflowPolicy);
+            }
+        protected:
+            void writeDataTo(const std::string_view data) override { push(data); }
+            void writeToOutStreamObject(BufferQ&&, std::exception_ptr&) override {}
+        private:
+            static QueueLimits limits(const size_t q, const size_t r, const OverflowPolicy p) { QueueLimits l; l.maxQueuedBytes = q; l.maxRecordBytes = r; l.policy = p; return l; }
+    };
+
+    // Calls writeRecordNow and keeps what the sink was asked to write
+    class NowSink : public LoggingOps
+    {
+        public:
+            NowSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~NowSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "NowSink"; }
+            bool now(const std::string& record) { return writeRecordNow(record); }
+            std::vector<std::string> out;
+        protected:
+            void writeDataTo(const std::string_view data) override { push(data); }
+            void writeToOutStreamObject(BufferQ&& q, std::exception_ptr&) override
+            {
+                while (!q.empty()) { out.emplace_back(q.front()); q.pop(); }
+            }
+    };
+
     // Records what write() hands to writeDataTo (after truncation), without queueing
     class CaptureSink : public LoggingOps
     {
@@ -670,6 +716,7 @@ namespace
             ~CaptureSink() override { stopWatcher(); }
             const std::string getClassId() const override { return "CaptureSink"; }
             std::vector<std::string> captured;
+            void forgetDrops() { m_recordsDropped = 0; }
 
         protected:
             void writeDataTo(const std::string_view data) override { captured.emplace_back(data); }
@@ -754,23 +801,104 @@ TEST(LoggingOpsBoundTest, theBoundIsFreeAgainAfterTheWatcherDrains)
     EXPECT_EQ(4u, sink.written.load());
 }
 
-TEST(LoggingOpsBoundTest, aRecordLargerThanTheBoundIsStillAdmittedWhenTheQueueIsEmpty)
+// A record larger than the whole bound can never fit: it is dropped and counted at once, never copied in, never waited for.
+TEST(LoggingOpsBoundTest, aRecordLargerThanTheWholeBoundIsDroppedUnderEitherPolicy)
 {
     for (const auto policy : {OverflowPolicy::Block, OverflowPolicy::DropNewest})
     {
-        CountingSink sink;
+        QuietCounter sink;
         sink.setQueueLimits(limits(10, 0, policy));
-        auto done = std::async(std::launch::async, [&] { sink.write(std::string(100, 'x')); sink.flush(); });
+        auto done = std::async(std::launch::async, [&] { sink.write(std::string(100, 'x')); sink.write("ok"); sink.flush(); });
         if (done.wait_for(10s) != std::future_status::ready)
         {
             ADD_FAILURE() << "an oversized record waited forever";
-            sink.shutdown();   // releases the blocked writer so the future can finish
+            sink.shutdown();
             done.wait();
             return;
         }
-        EXPECT_EQ(1u, sink.written.load());
-        EXPECT_EQ(0u, sink.getDroppedRecordCount());
+        EXPECT_EQ(1u, sink.written.load()) << "only the record that fits may be written";
+        EXPECT_EQ(1u, sink.getDroppedRecordCount());
     }
+}
+
+// A producer blocked under Block must follow a later switch to DropNewest even though the writer is still stalled.
+TEST(LoggingOpsBoundTest, aBlockedProducerFollowsASwitchToDropNewest)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    auto producer = std::async(std::launch::async, [&]
+    {
+        for (int i = 0; i < 10; ++i)
+            sink.write(std::string(40, 'a' + i));
+    });
+    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    EXPECT_EQ(std::future_status::ready, producer.wait_for(10s)) << "the producer stayed blocked after the switch to DropNewest";
+    EXPECT_GE(sink.getDroppedRecordCount(), 1u);
+    sink.release();
+}
+
+// Concurrent setters must publish one complete configuration at a time, never a mix of two.
+TEST(LoggingOpsBoundTest, concurrentSettersPublishOneCompleteConfigurationAtATime)
+{
+    ConfigSink sink;
+    const auto a = limits(1000, 100, OverflowPolicy::Block);
+    const auto b = limits(2000, 200, OverflowPolicy::DropNewest);
+    const auto same = [](const QueueLimits& x, const QueueLimits& y)
+    { return x.maxQueuedBytes == y.maxQueuedBytes && x.maxRecordBytes == y.maxRecordBytes && x.policy == y.policy; };
+    std::atomic<bool> go{false}, stop{false};
+    std::atomic<int> mixed{0};
+    auto spin = [&](const QueueLimits& l) { while (!go) {} for (int i = 0; i < 20000; ++i) sink.setQueueLimits(l); };
+    std::thread t1(spin, std::cref(a)), t2(spin, std::cref(b));
+    std::thread reader([&]
+    {
+        while (!go) {}
+        while (!stop)
+        {
+            const auto got = sink.config();
+            // The record cap lives outside the mutex's guarded fields but is written inside it, so a locked read sees a pair
+            if (!same(got, a) && !same(got, b) && (got.maxQueuedBytes != 0 || got.maxRecordBytes != 0))
+                ++mixed;
+        }
+    });
+    go = true;
+    t1.join();
+    t2.join();
+    stop = true;
+    reader.join();
+    EXPECT_EQ(0, mixed.load()) << "a reader saw a mix of two configurations";
+}
+
+// The record limit applies to the synchronous fatal/assert path too.
+TEST(LoggingOpsBoundTest, writeRecordNowHonoursTheRecordLimit)
+{
+    NowSink sink;
+    sink.setQueueLimits(limits(0, 40, OverflowPolicy::DropNewest));
+    EXPECT_TRUE(sink.now(std::string(100, 'x')));
+    ASSERT_EQ(1u, sink.out.size());
+    EXPECT_EQ(40u, sink.out[0].size());
+    EXPECT_EQ("...[truncated]", sink.out[0].substr(26));
+    EXPECT_EQ(1u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, aLimitEqualToTheMarkerKeepsTheMarkerAlone)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 14, OverflowPolicy::DropNewest));
+    sink.write(std::string(50, 'x'));
+    ASSERT_EQ(1u, sink.captured.size());
+    EXPECT_EQ("...[truncated]", sink.captured[0]);
+}
+
+TEST(LoggingOpsBoundTest, aLimitWithNoRoomForAWholeCharacterDropsAndCountsTheRecord)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 1, OverflowPolicy::DropNewest));
+    sink.write("\xC3\xA9\xC3\xA9");   // two 2-byte characters; one byte fits no character
+    EXPECT_TRUE(sink.captured.empty());
+    EXPECT_EQ(1u, sink.getDroppedRecordCount());
+    EXPECT_EQ(0u, sink.getTruncatedRecordCount());
+    sink.forgetDrops();   // keep the destructor from writing a report file
 }
 
 TEST(LoggingOpsBoundTest, defaultLimitsChangeNothing)
@@ -842,6 +970,6 @@ TEST(LoggingOpsBoundTest, droppedRecordsAreReportedInTheExceptionLog)
         ASSERT_GE(sink.getDroppedRecordCount(), 1u);
         sink.release();
     }
-    EXPECT_NE(std::string::npos, slurp(sd.dir / "LoggingExceptionsList.txt").find("log records were dropped because the queue was full"));
+    EXPECT_NE(std::string::npos, slurp(sd.dir / "LoggingExceptionsList.txt").find("log records were dropped (queue full, or record limit too small)"));
 }
 #endif

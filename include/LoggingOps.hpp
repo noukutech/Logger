@@ -62,8 +62,8 @@ namespace logger
      */
     struct QueueLimits
     {
-        std::size_t maxQueuedBytes = 0;   ///< Bytes waiting for the watcher. A record that finds the queue empty is always admitted.
-        std::size_t maxRecordBytes = 0;   ///< Longer records are cut at a UTF-8 boundary and end in "...[truncated]".
+        std::size_t maxQueuedBytes = 0;   ///< Bytes waiting for the watcher. A record larger than this can never fit and is dropped under either policy.
+        std::size_t maxRecordBytes = 0;   ///< Longer records are cut at a UTF-8 boundary and end in "...[truncated]"; a limit shorter than the marker cuts without it, and a record with no whole character inside the limit is dropped and counted.
         OverflowPolicy policy = OverflowPolicy::DropNewest;
     };
 
@@ -132,7 +132,8 @@ namespace logger
              * Bypasses the queue and calls writeToOutStreamObject() on the calling thread, so the
              * result belongs to this record alone (not to any other queued batch). Used by the
              * fatal/assert paths after flush(), right before the process terminates. A failure is
-             * also added to the exception list. File rotation is not applied to this record.
+             * also added to the exception list. File rotation is not applied to this record; the
+             * record length limit is.
              *
              * @param [in] record The formatted record.
              * @return true if the sink reported no error for this record.
@@ -163,7 +164,7 @@ namespace logger
              */
             void setQueueLimits(const QueueLimits& limits);
 
-            /// Records discarded by OverflowPolicy::DropNewest since the object was created.
+            /// Records discarded (queue full, larger than the queue bound, or no whole character inside maxRecordBytes) since the object was created.
             inline std::uint64_t getDroppedRecordCount() const noexcept     { return m_recordsDropped.load(); }
             /// Records cut to maxRecordBytes since the object was created.
             inline std::uint64_t getTruncatedRecordCount() const noexcept   { return m_recordsTruncated.load(); }

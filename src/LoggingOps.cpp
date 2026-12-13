@@ -107,17 +107,39 @@ void LoggingOps::stopWatcher()
 namespace
 {
     // Split a record into chunks of at most bufferSize - 1 bytes, each stored in an exactly sized string.
-    // `onPushed` runs after each chunk is stored, so a throw on a later chunk leaves every
-    // already-stored chunk accounted for.
+    // `onPushed(bytes)` runs after each chunk is stored, so a throw on a later chunk leaves every
+    // already-stored chunk accounted for (record count and queued bytes alike).
     template<typename OnPushed>
     void appendChunks(BufferQ& queue, const std::string_view data, OnPushed onPushed)
     {
         constexpr size_t chunkSize = bufferSize - 1;
         for (size_t pos = 0; pos < data.size(); pos += chunkSize)
         {
-            queue.emplace(data.substr(pos, chunkSize));
-            onPushed();
+            const auto chunk = data.substr(pos, chunkSize);
+            queue.emplace(chunk);
+            onPushed(chunk.size());
         }
+    }
+
+    // The record to store under a length limit: `data` itself, a cut copy held in `storage`, or an empty view
+    // when not even one whole UTF-8 character fits. `cut` tells the caller the limit applied.
+    std::string_view capRecord(const std::string_view data, const std::size_t maxRecord, std::string& storage, bool& cut)
+    {
+        cut = false;
+        if (maxRecord == 0 || data.size() <= maxRecord)
+            return data;
+        cut = true;
+        constexpr std::string_view marker = "...[truncated]";
+        // The marker is part of the limit; a limit shorter than the marker gets a plain cut
+        const bool withMarker = maxRecord >= marker.size();
+        std::size_t keep = withMarker ? maxRecord - marker.size() : maxRecord;
+        // data.size() > maxRecord >= keep, so data[keep] exists; back off to the start of a UTF-8 sequence
+        while (keep > 0 && (static_cast<unsigned char>(data[keep]) & 0xC0) == 0x80)
+            --keep;
+        storage.assign(data.substr(0, keep));
+        if (withMarker)
+            storage += marker;
+        return storage;
     }
 }
 
@@ -125,8 +147,15 @@ bool LoggingOps::writeRecordNow(const std::string_view record)
 {
     if (record.empty())
         return true;
+    std::string storage;
+    bool cut = false;
+    const auto capped = capRecord(record, m_maxRecordBytes.load(std::memory_order_relaxed), storage, cut);
+    if (cut)
+        ++(capped.empty() ? m_recordsDropped : m_recordsTruncated);
+    if (capped.empty())
+        return false;   // nothing fits under the record limit; it is counted as dropped
     BufferQ single;
-    appendChunks(single, record, []() {});
+    appendChunks(single, capped, [](std::size_t) {});
     std::exception_ptr excpPtr = nullptr;
     writeToOutStreamObject(std::move(single), excpPtr);
     if (excpPtr)
@@ -153,35 +182,35 @@ void LoggingOps::push(const std::string_view data)
             addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
             return;
         }
-        // Bounded queue. An empty queue always admits, so a record larger than the bound cannot wait forever.
-        const auto fits = [&]() { return m_maxQueuedBytes == 0 || m_DataRecords.empty() || m_queuedBytes + data.size() <= m_maxQueuedBytes; };
-        if (!fits())
+        // Bounded queue. Every wake-up re-reads the limits, so a producer waiting under Block follows a later
+        // setQueueLimits() (a raised bound, a switch to DropNewest, a smaller bound the record can no longer meet).
+        while (m_maxQueuedBytes != 0 && m_queuedBytes + data.size() > m_maxQueuedBytes)
         {
-            if (m_overflowPolicy == OverflowPolicy::DropNewest)
+            // A record larger than the whole bound can never fit; waiting would never end, so it is dropped under either policy
+            if (data.size() > m_maxQueuedBytes)
             {
                 ++m_recordsDropped;
-                m_dataReady = true;   // the queue is full: make the watcher drain it
-                lock.unlock();
-                m_DataRecordsCv.notify_all();
                 return;
-            }
-            // Block: the watcher is only woken at 256 records by default, which a small bound never reaches
-            while (!fits() && !m_shutAndExit)
-            {
-                m_dataReady = true;
-                m_DataRecordsCv.notify_all();
-                m_DataRecordsCv.wait(lock);
             }
             if (m_shutAndExit)
             {
                 addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
                 return;
             }
+            m_dataReady = true;   // the queue is full: make the watcher drain it (it is otherwise only woken at 256 records)
+            if (m_overflowPolicy == OverflowPolicy::DropNewest)
+            {
+                ++m_recordsDropped;
+                lock.unlock();
+                m_DataRecordsCv.notify_all();
+                return;
+            }
+            m_DataRecordsCv.notify_all();
+            m_DataRecordsCv.wait(lock);
         }
         try
         {
-            appendChunks(m_DataRecords, data, [this]() { ++m_pushedSeq; });
-            m_queuedBytes += data.size();
+            appendChunks(m_DataRecords, data, [this](std::size_t bytes) { ++m_pushedSeq; m_queuedBytes += bytes; });
         }
         catch (...)
         {
@@ -281,32 +310,24 @@ void LoggingOps::write(const std::string_view data)
     if (data.empty())
         return;
 
-    const auto maxRecord = m_maxRecordBytes.load(std::memory_order_relaxed);
-    if (maxRecord != 0 && data.size() > maxRecord)
-    {
-        constexpr std::string_view marker = "...[truncated]";
-        // Keep room for the marker, and never cut inside a UTF-8 sequence
-        std::size_t keep = maxRecord > marker.size() ? maxRecord - marker.size() : maxRecord;
-        while (keep > 0 && (static_cast<unsigned char>(data[keep]) & 0xC0) == 0x80)
-            --keep;
-        std::string cut(data.substr(0, keep));
-        if (maxRecord > marker.size())
-            cut += marker;
-        ++m_recordsTruncated;
-        writeDataTo(cut);
-        return;
-    }
-    writeDataTo(data);
+    std::string storage;
+    bool cut = false;
+    const auto capped = capRecord(data, m_maxRecordBytes.load(std::memory_order_relaxed), storage, cut);
+    if (cut)
+        ++(capped.empty() ? m_recordsDropped : m_recordsTruncated);
+    if (!capped.empty())
+        writeDataTo(capped);
 }
 
 void LoggingOps::setQueueLimits(const QueueLimits& limits)
 {
     {
         std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+        // One critical section for all three fields, so concurrent setters leave one complete configuration
         m_maxQueuedBytes = limits.maxQueuedBytes;
         m_overflowPolicy = limits.policy;
+        m_maxRecordBytes.store(limits.maxRecordBytes, std::memory_order_relaxed);
     }
-    m_maxRecordBytes.store(limits.maxRecordBytes, std::memory_order_relaxed);
     m_DataRecordsCv.notify_all();   // a producer blocked under the old bound re-evaluates
 }
 
@@ -508,7 +529,7 @@ void LoggingOps::collectAndPrintExceptions()
             }
         }
         if (m_recordsDropped.load() > 0)
-            text += constructMsg(std::runtime_error(std::to_string(m_recordsDropped.load()) + " log records were dropped because the queue was full"));
+            text += constructMsg(std::runtime_error(std::to_string(m_recordsDropped.load()) + " log records were dropped (queue full, or record limit too small)"));
         if (m_excpDropped > 0)
             text += constructMsg(std::runtime_error(std::to_string(m_excpDropped) + " further exceptions were not stored (limit "
                                                     + std::to_string(maxStoredExceptions) + ")"));
