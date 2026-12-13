@@ -450,27 +450,32 @@ TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
     locale_t de = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
     if (de == nullptr)
         GTEST_SKIP() << "de_DE.UTF-8 is not installed";
+    // The month must be spelled differently in the two locales (not April, June ...), or the test proves nothing
+    const auto expectedC = referenceLocal("%B");
+    const auto old0 = uselocale(de);
+    const auto expectedDe = referenceLocal("%B");
+    uselocale(old0);
+    if (expectedC == expectedDe)
+    {
+        freelocale(de);
+        GTEST_SKIP() << "this month is spelled the same in C and de_DE: " << expectedC;
+    }
     Clock clock("%B");
     std::string inC, inDe;
-    for (int attempt = 0; attempt < 5; ++attempt)
+    bool sameSecond = false;
+    for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
     {
         const auto start = std::time(nullptr);
         inC = clock.getLocalTimeStr();
         const auto old = uselocale(de);
         inDe = clock.getLocalTimeStr();
         uselocale(old);
-        if (std::time(nullptr) == start)
-            break;   // both calls fell in one second
+        sameSecond = std::time(nullptr) == start;   // both calls inside one second, where a cache would hit
     }
     freelocale(de);
-    EXPECT_EQ(referenceLocal("%B"), inC);
-    // The German month name differs from the C one for every month except May ("Mai" vs "May") and similar, so compare
-    // with the reference taken under the same locale instead of the C one.
-    locale_t again = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
-    const auto old = uselocale(again);
-    const auto expectedDe = referenceLocal("%B");
-    uselocale(old);
-    freelocale(again);
+    if (!sameSecond)
+        GTEST_SKIP() << "no attempt finished inside one second";
+    EXPECT_EQ(expectedC, inC);
     EXPECT_EQ(expectedDe, inDe) << "a locale-dependent format was served from the cache";
 }
 
