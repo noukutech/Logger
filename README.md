@@ -130,7 +130,7 @@ Limits: prebuilt binaries are tied to the OS, architecture and compiler/standard
 
 You can configure the logger by modifying the `Logger.hpp` file or by passing configuration options during build and installation. The logger supports various configuration options such as cconsole logging/file logging, log file name (if file logging is enabled), max log file size, msg format, and more.
 
-The options are the `LOGGER_*` CMake cache variables (`LOGGER_FILE_LOGGING`, `LOGGER_LOG_FILE_NAME`, `LOGGER_LOG_FILE_PATH`, `LOGGER_FILE_SIZE`, `LOGGER_MAX_ARCHIVES`, `LOGGER_LOG_FILE_EXTN`, `LOGGER_BUILD_TESTS`, `LOGGER_WARNINGS_AS_ERRORS`); see "Build and install with CMake" above or run `cmake -LH` in a build directory.
+The options are the `LOGGER_*` CMake cache variables (`LOGGER_FILE_LOGGING`, `LOGGER_LOG_FILE_NAME`, `LOGGER_LOG_FILE_PATH`, `LOGGER_FILE_SIZE`, `LOGGER_MAX_ARCHIVES`, `LOGGER_MAX_QUEUE_BYTES`, `LOGGER_MAX_RECORD_BYTES`, `LOGGER_OVERFLOW_POLICY`, `LOGGER_LOG_FILE_EXTN`, `LOGGER_BUILD_TESTS`, `LOGGER_WARNINGS_AS_ERRORS`); see "Build and install with CMake" above or run `cmake -LH` in a build directory.
 
 ## Usages
 
@@ -191,6 +191,15 @@ TEST_F(LoggerTest, testLogEntryExitWithMsg)
     testLoggedData(LOG_TYPE::LOG_INFO, __PRETTY_FUNCTION__, BACKWARD_ANGLES);
 }
 ```
+
+### Bounding memory: queue size, record length, overflow policy
+
+Records wait in an in-memory queue until the writer thread takes them. By default that queue and the record length are unbounded, as before. To bound them, set `-DLOGGER_MAX_QUEUE_BYTES=4MB` (bytes waiting for the writer), `-DLOGGER_MAX_RECORD_BYTES=8192` (longer formatted records are cut at a UTF-8 boundary and end in `...[truncated]`; the limit covers the whole record, header included) and `-DLOGGER_OVERFLOW_POLICY=drop|block`, or call `loggingOps.setQueueLimits({maxQueuedBytes, maxRecordBytes, policy})` at run time.
+
+- `drop` (default): when a record does not fit it is discarded and counted (`getDroppedRecordCount()`) and the total is written to `LoggingExceptionsList.txt`. The queue call itself never waits, but see the note below on the built-in sinks.
+- `block`: the caller waits until the writer has drained the queue. A blocked caller holds the logging lock, so every other thread waits behind it, and a log call made from inside a sink's own writer cannot make progress; use it when losing a record is worse than stalling.
+
+A record larger than the whole queue bound can never fit, so it is dropped and counted at once under either policy. A record with no whole UTF-8 character inside the record limit is dropped and counted too, and a record limit shorter than the marker cuts without it. The record limit also applies to the sink write of `LOG_FATAL` and `LOG_ASSERT` records; if that write fails, the stderr copy is the full, uncapped record. **Built-in sinks:** `ConsoleOps` flushes after every record and `FileOps` flushes before queueing whenever the file already exists, so a slow output already holds the calling thread whichever policy is set; the queue bound and `drop`/`block` matter for burst writers that do not flush (custom `LoggingOps` sinks and `push()` callers). The bound covers the queue only: the batch the writer is currently writing is extra, and each record is still a separate allocation (a preallocated ring is not implemented). A record longer than 4096 bytes is still written as one line per 4096-byte chunk unless `LOGGER_MAX_RECORD_BYTES` cuts it first.
 
 ### Runtime level filter
 

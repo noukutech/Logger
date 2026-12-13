@@ -562,6 +562,8 @@ namespace logger
      * Drains everything queued before it, then writes the record synchronously, so the write
      * result belongs to this record alone. abort()/exit() skip destructors, so this is the last
      * chance: if the sink reports a failure for this record, it goes to stderr instead.
+     * The record length limit applies to the sink write only; the stderr copy is the full
+     * record, because it is the last copy of a record that could not be stored.
      *
      * @return true if the sink wrote the record; false if it was sent to stderr instead.
      */
