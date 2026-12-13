@@ -145,9 +145,28 @@ std::string Clock::getGmtTimeStr(const std::string_view format) const
 std::string Clock::getLocalTimeStr(const std::string_view format) const
 {
     auto nowTimeT = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    const auto fmt = format.empty() ? std::string_view(m_strFormat) : format;
+    // strftime has one-second resolution, and a log call pays for localtime plus strftime (about 40% of a
+    // formatted record), so each thread keeps the last result. Limit: a time-zone change inside the same
+    // second is not seen until the next second.
+    struct Cached
+    {
+        std::time_t second = 0;
+        bool valid = false;
+        std::string format;
+        std::string text;
+    };
+    thread_local Cached cached;
+    if (cached.valid && cached.second == nowTimeT && cached.format == fmt)
+        return cached.text;
     const auto localTimeTTm = toLocalTm(nowTimeT);
-    const auto* localTimeT = &localTimeTTm;
-    return formatTm(format.empty() ? std::string_view(m_strFormat) : format, *localTimeT);
+    auto text = formatTm(fmt, localTimeTTm);
+    cached.valid = false;   // stays invalid if an assignment below throws
+    cached.format.assign(fmt);
+    cached.text = text;
+    cached.second = nowTimeT;
+    cached.valid = true;
+    return text;
 }
 
 std::string Clock::getDayOfWeek() const

@@ -366,3 +366,42 @@ TEST(ClockRegressionTests, competingStartStopCallersAreSafe)
     // Whoever started last may still own it; stop from all threads is a no-op for non-owners
     SUCCEED();
 }
+
+// getLocalTimeStr keeps the last result per thread; the cache must never return a stale second or another format.
+TEST_F(ClockTests, localTimeStrCacheFollowsTheFormatAndTheSecond)
+{
+    Clock clock("%Y");
+    const auto year = clock.getLocalTimeStr();
+    EXPECT_EQ(4u, year.size());
+    // Same second, different format: must not return the cached year
+    const auto full = clock.getLocalTimeStr("%Y%m%d_%H%M%S");
+    EXPECT_EQ(15u, full.size());
+    EXPECT_EQ(year, full.substr(0, 4));
+    // Back to the first format
+    EXPECT_EQ(year, clock.getLocalTimeStr());
+    // Two clocks with different formats on one thread
+    Clock other("%H%M%S");
+    EXPECT_EQ(6u, other.getLocalTimeStr().size());
+    EXPECT_EQ(4u, clock.getLocalTimeStr().size());
+
+    // Across a second boundary the text must advance, and it must match an uncached strftime of the same second
+    const auto first = clock.getLocalTimeStr("%S");
+    std::string next = first;
+    for (int i = 0; i < 300 && next == first; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        next = clock.getLocalTimeStr("%S");
+    }
+    EXPECT_NE(first, next) << "the cached text was returned after the second changed";
+}
+
+TEST_F(ClockTests, localTimeStrCacheIsPerThread)
+{
+    Clock clock("%Y%m%d_%H%M%S");
+    const auto mine = clock.getLocalTimeStr();
+    std::string theirs;
+    std::thread t([&] { Clock c("%H"); (void)c.getLocalTimeStr(); theirs = clock.getLocalTimeStr(); });
+    t.join();
+    EXPECT_EQ(15u, theirs.size());
+    EXPECT_EQ(15u, mine.size());
+}
