@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <ctime>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +25,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 using namespace logger;
@@ -745,6 +749,80 @@ namespace
         l.policy = policy;
         return l;
     }
+
+    // Writes ten 40-byte records per thread and counts the ones accepted
+    struct Producers
+    {
+        std::atomic<int> accepted{0};
+        std::vector<std::future<void>> done;
+
+        void start(QuietGate& sink, const int threads = 1)
+        {
+            for (int t = 0; t < threads; ++t)
+                done.push_back(std::async(std::launch::async, [this, &sink]
+                {
+                    for (int i = 0; i < 10; ++i)
+                    {
+                        sink.write(std::string(40, 'a' + i));
+                        ++accepted;
+                    }
+                }));
+        }
+
+        // With the writer gated: 2 records fill the 100-byte bound, the watcher takes them into the gate, 2 more fill it
+        // again, and everything after is blocked. Waits for that state instead of sleeping a fixed time, so a slow runner
+        // is not mistaken for a failure; fewer than 4 accepted means producers are not woken when the watcher pops a batch.
+        bool blockedBehindTheGate()
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (accepted.load() < 4 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(1ms);
+            std::this_thread::sleep_for(100ms);   // and it stays there
+            return accepted.load() == 4 && !anyDone();
+        }
+
+        bool anyDone()
+        {
+            for (auto& f : done)
+                if (f.wait_for(0ms) == std::future_status::ready)
+                    return true;
+            return false;
+        }
+
+        bool allDoneWithin(const std::chrono::seconds limit)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + limit;
+            for (auto& f : done)
+                if (f.wait_until(deadline) != std::future_status::ready)
+                    return false;
+            return true;
+        }
+    };
+
+    // Declared after the producers, so it runs first when a failed assertion leaves the test early: it opens the gate and
+    // shuts the sink down, which also releases blocked producers, so the futures can finish instead of hanging the run.
+    struct Unstall
+    {
+        QuietGate& sink;
+        ~Unstall() { sink.release(); sink.shutdown(); }
+    };
+
+    // Process CPU time (user + system); std::clock() is wall time on Windows UCRT, so it cannot show idleness there
+    double processCpuMs()
+    {
+#ifdef _WIN32
+        FILETIME created, exited, kernel, user;
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+        const auto ms = [](const FILETIME& f)
+        { return static_cast<double>((static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 10000.0; };
+        return ms(kernel) + ms(user);
+#else
+        rusage ru{};
+        getrusage(RUSAGE_SELF, &ru);
+        const auto ms = [](const timeval& t) { return 1000.0 * static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) / 1000.0; };
+        return ms(ru.ru_utime) + ms(ru.ru_stime);
+#endif
+    }
 }
 
 TEST(LoggingOpsBoundTest, dropNewestDiscardsAndCountsWhenTheQueueIsFull)
@@ -763,22 +841,12 @@ TEST(LoggingOpsBoundTest, blockPolicyHoldsTheProducerUntilTheWatcherDrains)
 {
     QuietGate sink;
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
-    std::atomic<int> produced{0};
-    auto producer = std::async(std::launch::async, [&]
-    {
-        for (int i = 0; i < 10; ++i)
-        {
-            sink.write(std::string(40, 'a' + i));
-            ++produced;
-        }
-    });
-    // The writer is gated, so after one batch the queue cannot drain and the producer must be held back
-    EXPECT_EQ(std::future_status::timeout, producer.wait_for(300ms)) << "the producer was not blocked by a full queue";
-    // 2 records fill the bound, the watcher takes them (and holds them in the gate), 2 more fill it again;
-    // the fifth cannot be admitted. Fewer means producers are not woken when the watcher pops a batch.
-    EXPECT_EQ(4, produced.load());
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate()) << "the producer was not held back by the full queue, accepted " << producers.accepted.load();
     sink.release();
-    ASSERT_EQ(std::future_status::ready, producer.wait_for(10s)) << "the producer never resumed after the queue drained";
+    ASSERT_TRUE(producers.allDoneWithin(10s)) << "the producer never resumed after the queue drained";
     sink.flush();
     EXPECT_EQ(10u, sink.written.load());
     EXPECT_EQ(0u, sink.getDroppedRecordCount());
@@ -788,16 +856,15 @@ TEST(LoggingOpsBoundTest, shutdownReleasesABlockedProducer)
 {
     QuietGate sink;
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
-    auto producer = std::async(std::launch::async, [&]
-    {
-        for (int i = 0; i < 10; ++i)
-            sink.write(std::string(40, 'a' + i));
-    });
-    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
     std::thread stopper([&] { sink.shutdown(); });   // joins the watcher, which is held by the gate
-    EXPECT_EQ(std::future_status::ready, producer.wait_for(10s)) << "a blocked producer was not released by shutdown";
+    const bool released = producers.allDoneWithin(10s);
     sink.release();
     stopper.join();
+    EXPECT_TRUE(released) << "a blocked producer was not released by shutdown";
 }
 
 // The byte count restarts when the watcher takes a batch: after a flush the whole bound is free again.
@@ -840,16 +907,13 @@ TEST(LoggingOpsBoundTest, aBlockedProducerFollowsASwitchToDropNewest)
 {
     QuietGate sink;
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
-    auto producer = std::async(std::launch::async, [&]
-    {
-        for (int i = 0; i < 10; ++i)
-            sink.write(std::string(40, 'a' + i));
-    });
-    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
-    EXPECT_EQ(std::future_status::ready, producer.wait_for(10s)) << "the producer stayed blocked after the switch to DropNewest";
+    EXPECT_TRUE(producers.allDoneWithin(10s)) << "the producer stayed blocked after the switch to DropNewest";
     EXPECT_GE(sink.getDroppedRecordCount(), 1u);
-    sink.release();
 }
 
 // Concurrent setters must publish one complete configuration at a time, never a mix of two.
@@ -906,19 +970,12 @@ TEST(LoggingOpsBoundTest, aBlockedProducerWokenByFreedSpaceDuringShutdownIsRejec
 {
     ShutGate sink;
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
-    std::atomic<int> produced{0};
-    auto producer = std::async(std::launch::async, [&]
-    {
-        for (int i = 0; i < 10; ++i)
-        {
-            sink.write(std::string(40, 'a' + i));
-            ++produced;
-        }
-    });
-    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
-    ASSERT_EQ(4, produced.load());
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
     sink.shutdownAndUnbound();
-    ASSERT_EQ(std::future_status::ready, producer.wait_for(10s));
+    ASSERT_TRUE(producers.allDoneWithin(10s));
     sink.release();
     sink.shutdown();
     EXPECT_EQ(4u, sink.written.load()) << "records submitted after shutdown started were enqueued";
@@ -929,18 +986,16 @@ TEST(LoggingOpsBoundTest, blockedProducersDoNotBurnCpuWhileTheWriterIsStalled)
 {
     QuietGate sink;
     sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
-    auto fill = [&]{ for (int i = 0; i < 10; ++i) sink.write(std::string(40, 'a' + i)); };
-    auto p1 = std::async(std::launch::async, fill);
-    auto p2 = std::async(std::launch::async, fill);
-    std::this_thread::sleep_for(200ms);   // both are blocked behind the gated writer
-    ASSERT_EQ(std::future_status::timeout, p1.wait_for(0ms));
-    const auto cpu0 = std::clock();
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink, 2);
+    ASSERT_TRUE(producers.blockedBehindTheGate()) << "accepted " << producers.accepted.load();
+    const auto cpu0 = processCpuMs();
     std::this_thread::sleep_for(600ms);
-    const auto cpuMs = 1000.0 * static_cast<double>(std::clock() - cpu0) / CLOCKS_PER_SEC;
+    const auto cpuMs = processCpuMs() - cpu0;
     EXPECT_LT(cpuMs, 150.0) << "blocked producers spun for " << cpuMs << " ms of CPU in 600 ms";
     sink.release();
-    EXPECT_EQ(std::future_status::ready, p1.wait_for(10s));
-    EXPECT_EQ(std::future_status::ready, p2.wait_for(10s));
+    EXPECT_TRUE(producers.allDoneWithin(10s));
 }
 
 // The record limit applies to the synchronous fatal/assert path too.
