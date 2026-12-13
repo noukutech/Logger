@@ -56,6 +56,12 @@ using namespace logger;
         return std::string();   // documented fallback; dereferencing cend() was UB
 }
 
+/*static*/ std::atomic<int>& Logger::minLogRankStorage() noexcept
+{
+    static std::atomic<int> rank{0};   // 0 = everything; constant initialization, no order hazard
+    return rank;
+}
+
 /*static*/ LoggingOps& Logger::buildLoggingOpsObject() noexcept
 {
     // Magic static: initialized exactly once, thread-safe (C++11 and later)

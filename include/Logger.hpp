@@ -38,6 +38,7 @@
 #include "Clock.hpp"
 #include "LoggingOps.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <format>
 #include <unordered_map>
@@ -150,6 +151,14 @@ namespace logger
              * @return A reference to the LoggingOps object.
              */
             static LoggingOps& buildLoggingOpsObject() noexcept;
+
+            /**
+             * @brief Storage of the runtime minimum-severity rank (see setLogLevel in LogHelper.hpp).
+             * Owned by the library, not by the header, so every module that links it shares one value
+             * even when the header is compiled with hidden visibility. Constant-initialized, so it is
+             * usable from static initializers of any translation unit.
+             */
+            static std::atomic<int>& minLogRankStorage() noexcept;
 
             Logger() = delete;
             Logger(const std::string_view timeFormat);
