@@ -26,6 +26,10 @@ set(LOGGER_LOG_FILE_PATH "" CACHE STRING "Existing directory for the log file (f
 set(LOGGER_MAX_ARCHIVES "" CACHE STRING "Keep at most this many rotated log files, oldest deleted first; unset or 0 keeps all (file logging only)")
 set(LOGGER_LOG_FILE_NAME "" CACHE STRING "Log file name; required when LOGGER_FILE_LOGGING=ON")
 set(LOGGER_LOG_FILE_EXTN "" CACHE STRING "Log file extension (file logging only)")
+set(LOGGER_MAX_QUEUE_BYTES "" CACHE STRING "Bound the bytes waiting in the in-memory queue, e.g. 4MB; unset or 0 = unbounded")
+set(LOGGER_MAX_RECORD_BYTES "" CACHE STRING "Cut longer records and end them with ...[truncated], e.g. 8192; unset or 0 = no limit")
+set(LOGGER_OVERFLOW_POLICY "drop" CACHE STRING "When the queue is full: drop (discard and count the new record) or block (the caller waits)")
+set_property(CACHE LOGGER_OVERFLOW_POLICY PROPERTY STRINGS drop block)
 
 # A configuration-less single-config build would get no named configuration in the
 # export and no logger.pc, so default to Release.

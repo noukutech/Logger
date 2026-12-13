@@ -644,3 +644,204 @@ TEST(LoggingOpsFaultTest, partialPushPastThresholdWakesWatcher)
     EXPECT_TRUE(drained) << "watcher was not woken after a partial push crossed the threshold";
 }
 #endif  // LOGGER_TEST_SANITIZED
+
+// ---- Item 6: bounded queue, overflow policy, maximum record length ----
+namespace
+{
+    // GatedSink that leaves no drop counter or exception behind, so its destructor writes no report file
+    class QuietGate : public GatedSink
+    {
+        public:
+            ~QuietGate() override
+            {
+                release();
+                stopWatcher();
+                m_recordsDropped = 0;
+                std::scoped_lock<std::mutex> lock(m_excpMtx);
+                m_excpPtrVec.clear();
+            }
+    };
+
+    // Records what write() hands to writeDataTo (after truncation), without queueing
+    class CaptureSink : public LoggingOps
+    {
+        public:
+            CaptureSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~CaptureSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "CaptureSink"; }
+            std::vector<std::string> captured;
+
+        protected:
+            void writeDataTo(const std::string_view data) override { captured.emplace_back(data); }
+            void writeToOutStreamObject(BufferQ&&, std::exception_ptr&) override {}
+    };
+
+    QueueLimits limits(const size_t queued, const size_t record, const OverflowPolicy policy)
+    {
+        QueueLimits l;
+        l.maxQueuedBytes = queued;
+        l.maxRecordBytes = record;
+        l.policy = policy;
+        return l;
+    }
+}
+
+TEST(LoggingOpsBoundTest, dropNewestDiscardsAndCountsWhenTheQueueIsFull)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    for (int i = 0; i < 10; ++i)
+        sink.write(std::string(40, 'a' + i));
+    EXPECT_GE(sink.getDroppedRecordCount(), 1u) << "the third 40-byte record cannot fit in 100 bytes";
+    sink.release();
+    sink.flush();
+    EXPECT_EQ(10u, sink.written.load() + sink.getDroppedRecordCount()) << "a record was neither written nor counted as dropped";
+}
+
+TEST(LoggingOpsBoundTest, blockPolicyHoldsTheProducerUntilTheWatcherDrains)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    std::atomic<int> produced{0};
+    auto producer = std::async(std::launch::async, [&]
+    {
+        for (int i = 0; i < 10; ++i)
+        {
+            sink.write(std::string(40, 'a' + i));
+            ++produced;
+        }
+    });
+    // The writer is gated, so after one batch the queue cannot drain and the producer must be held back
+    EXPECT_EQ(std::future_status::timeout, producer.wait_for(300ms)) << "the producer was not blocked by a full queue";
+    // 2 records fill the bound, the watcher takes them (and holds them in the gate), 2 more fill it again;
+    // the fifth cannot be admitted. Fewer means producers are not woken when the watcher pops a batch.
+    EXPECT_EQ(4, produced.load());
+    sink.release();
+    ASSERT_EQ(std::future_status::ready, producer.wait_for(10s)) << "the producer never resumed after the queue drained";
+    sink.flush();
+    EXPECT_EQ(10u, sink.written.load());
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, shutdownReleasesABlockedProducer)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    auto producer = std::async(std::launch::async, [&]
+    {
+        for (int i = 0; i < 10; ++i)
+            sink.write(std::string(40, 'a' + i));
+    });
+    ASSERT_EQ(std::future_status::timeout, producer.wait_for(300ms));
+    std::thread stopper([&] { sink.shutdown(); });   // joins the watcher, which is held by the gate
+    EXPECT_EQ(std::future_status::ready, producer.wait_for(10s)) << "a blocked producer was not released by shutdown";
+    sink.release();
+    stopper.join();
+}
+
+// The byte count restarts when the watcher takes a batch: after a flush the whole bound is free again.
+TEST(LoggingOpsBoundTest, theBoundIsFreeAgainAfterTheWatcherDrains)
+{
+    CountingSink sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    sink.write(std::string(40, 'a'));
+    sink.write(std::string(40, 'b'));
+    sink.flush();
+    sink.write(std::string(40, 'c'));
+    sink.write(std::string(40, 'd'));   // 80 queued again: fits; a stale byte count would drop it
+    sink.flush();
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+    EXPECT_EQ(4u, sink.written.load());
+}
+
+TEST(LoggingOpsBoundTest, aRecordLargerThanTheBoundIsStillAdmittedWhenTheQueueIsEmpty)
+{
+    for (const auto policy : {OverflowPolicy::Block, OverflowPolicy::DropNewest})
+    {
+        CountingSink sink;
+        sink.setQueueLimits(limits(10, 0, policy));
+        auto done = std::async(std::launch::async, [&] { sink.write(std::string(100, 'x')); sink.flush(); });
+        if (done.wait_for(10s) != std::future_status::ready)
+        {
+            ADD_FAILURE() << "an oversized record waited forever";
+            sink.shutdown();   // releases the blocked writer so the future can finish
+            done.wait();
+            return;
+        }
+        EXPECT_EQ(1u, sink.written.load());
+        EXPECT_EQ(0u, sink.getDroppedRecordCount());
+    }
+}
+
+TEST(LoggingOpsBoundTest, defaultLimitsChangeNothing)
+{
+    CountingSink sink;
+    for (int i = 0; i < 2000; ++i)
+        sink.write(std::string(200, 'x'));
+    sink.flush();
+    EXPECT_EQ(2000u, sink.written.load());
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+    EXPECT_EQ(0u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, longRecordsAreTruncatedWithAMarker)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 40, OverflowPolicy::DropNewest));
+    sink.write(std::string(100, 'x'));
+    sink.write(std::string(40, 'y'));   // exactly at the limit: untouched
+    sink.write(std::string("short"));
+    ASSERT_EQ(3u, sink.captured.size());
+    EXPECT_EQ(40u, sink.captured[0].size());
+    EXPECT_EQ("...[truncated]", sink.captured[0].substr(40 - 14));
+    EXPECT_EQ(std::string(40, 'y'), sink.captured[1]);
+    EXPECT_EQ("short", sink.captured[2]);
+    EXPECT_EQ(1u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, truncationNeverSplitsAUtf8Sequence)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 41, OverflowPolicy::DropNewest));
+    std::string text;
+    for (int i = 0; i < 60; ++i)
+        text += "\xC3\xA9";   // 2-byte 'e acute', 120 bytes
+    sink.write(text);
+    ASSERT_EQ(1u, sink.captured.size());
+    const auto& out = sink.captured[0];
+    ASSERT_GT(out.size(), 14u);
+    const auto body = out.substr(0, out.size() - 14);
+    EXPECT_EQ("...[truncated]", out.substr(out.size() - 14));
+    EXPECT_EQ(0u, body.size() % 2) << "a 2-byte sequence was cut in half";
+    for (size_t i = 0; i < body.size(); i += 2)
+        EXPECT_EQ("\xC3\xA9", body.substr(i, 2));
+}
+
+TEST(LoggingOpsBoundTest, aLimitShorterThanTheMarkerCutsWithoutIt)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 10, OverflowPolicy::DropNewest));
+    sink.write(std::string(50, 'x'));
+    ASSERT_EQ(1u, sink.captured.size());
+    EXPECT_EQ(std::string(10, 'x'), sink.captured[0]);
+}
+
+#ifndef _WIN32
+// The number of dropped records reaches the exception log, so loss is never silent.
+TEST(LoggingOpsBoundTest, droppedRecordsAreReportedInTheExceptionLog)
+{
+    SecDir sd;
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    {
+        GatedSink sink;
+        sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+        for (int i = 0; i < 10; ++i)
+            sink.write(std::string(40, 'a' + i));
+        ASSERT_GE(sink.getDroppedRecordCount(), 1u);
+        sink.release();
+    }
+    EXPECT_NE(std::string::npos, slurp(sd.dir / "LoggingExceptionsList.txt").find("log records were dropped because the queue was full"));
+}
+#endif

@@ -146,16 +146,42 @@ void LoggingOps::push(const std::string_view data)
     bool notifyWatcher = false;
     std::exception_ptr pushFailure = nullptr;
     {
-        std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+        std::unique_lock<std::mutex> lock(m_DataRecordsMtx);
         // Admission closes as soon as shutdown starts, so steady producers cannot keep the watcher from exiting
         if (m_shutAndExit)
         {
             addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
             return;
         }
+        // Bounded queue. An empty queue always admits, so a record larger than the bound cannot wait forever.
+        const auto fits = [&]() { return m_maxQueuedBytes == 0 || m_DataRecords.empty() || m_queuedBytes + data.size() <= m_maxQueuedBytes; };
+        if (!fits())
+        {
+            if (m_overflowPolicy == OverflowPolicy::DropNewest)
+            {
+                ++m_recordsDropped;
+                m_dataReady = true;   // the queue is full: make the watcher drain it
+                lock.unlock();
+                m_DataRecordsCv.notify_all();
+                return;
+            }
+            // Block: the watcher is only woken at 256 records by default, which a small bound never reaches
+            while (!fits() && !m_shutAndExit)
+            {
+                m_dataReady = true;
+                m_DataRecordsCv.notify_all();
+                m_DataRecordsCv.wait(lock);
+            }
+            if (m_shutAndExit)
+            {
+                addRaisedException(std::make_exception_ptr(std::runtime_error("Log record dropped: logging after shutdown")));
+                return;
+            }
+        }
         try
         {
             appendChunks(m_DataRecords, data, [this]() { ++m_pushedSeq; });
+            m_queuedBytes += data.size();
         }
         catch (...)
         {
@@ -184,6 +210,7 @@ bool LoggingOps::pop(BufferQ& data)
 
     BufferQ().swap(data);
     data.swap(m_DataRecords);
+    m_queuedBytes = 0;
     return true;
 }
 
@@ -199,6 +226,8 @@ void LoggingOps::keepWatchAndPull()
         const bool success = pop(dataq);
         const auto batchSize = dataq.size();
         dataLock.unlock();
+        if (success)
+            m_DataRecordsCv.notify_all();   // producers blocked on a full queue can continue while we write
 
         if (success)
         {
@@ -252,7 +281,33 @@ void LoggingOps::write(const std::string_view data)
     if (data.empty())
         return;
 
+    const auto maxRecord = m_maxRecordBytes.load(std::memory_order_relaxed);
+    if (maxRecord != 0 && data.size() > maxRecord)
+    {
+        constexpr std::string_view marker = "...[truncated]";
+        // Keep room for the marker, and never cut inside a UTF-8 sequence
+        std::size_t keep = maxRecord > marker.size() ? maxRecord - marker.size() : maxRecord;
+        while (keep > 0 && (static_cast<unsigned char>(data[keep]) & 0xC0) == 0x80)
+            --keep;
+        std::string cut(data.substr(0, keep));
+        if (maxRecord > marker.size())
+            cut += marker;
+        ++m_recordsTruncated;
+        writeDataTo(cut);
+        return;
+    }
     writeDataTo(data);
+}
+
+void LoggingOps::setQueueLimits(const QueueLimits& limits)
+{
+    {
+        std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+        m_maxQueuedBytes = limits.maxQueuedBytes;
+        m_overflowPolicy = limits.policy;
+    }
+    m_maxRecordBytes.store(limits.maxRecordBytes, std::memory_order_relaxed);
+    m_DataRecordsCv.notify_all();   // a producer blocked under the old bound re-evaluates
 }
 
 void LoggingOps::write(const std::vector<std::string_view>& dataVec) noexcept
@@ -412,7 +467,7 @@ void LoggingOps::collectAndPrintExceptions()
 {
     // Check for if there is any data write exceptions
     // before quitting. If so, log them in a common file
-    if (m_excpPtrVec.empty())
+    if (m_excpPtrVec.empty() && m_recordsDropped.load() == 0)
         return;
     // Best-effort report, called from the destructor: nothing in here (formatting, allocation,
     // current_path, locking) may throw out of it, or the process terminates.
@@ -452,6 +507,8 @@ void LoggingOps::collectAndPrintExceptions()
                 text += constructMsg(std::runtime_error("unknown (non-std) exception"));
             }
         }
+        if (m_recordsDropped.load() > 0)
+            text += constructMsg(std::runtime_error(std::to_string(m_recordsDropped.load()) + " log records were dropped because the queue was full"));
         if (m_excpDropped > 0)
             text += constructMsg(std::runtime_error(std::to_string(m_excpDropped) + " further exceptions were not stored (limit "
                                                     + std::to_string(maxStoredExceptions) + ")"));
