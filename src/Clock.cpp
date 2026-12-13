@@ -33,6 +33,7 @@
 
 #include <iomanip>
 #include <array>
+#include <cstring>
 #include <ctime>
 
 using namespace logger;
@@ -60,6 +61,20 @@ namespace
         gmtime_r(&timeT, &tmVal);
 #endif
         return tmVal;
+    }
+
+    // True when every conversion in `format` prints digits only, so the text depends on the time and nothing else
+    bool isNumericOnlyFormat(const std::string_view format)
+    {
+        constexpr std::string_view numeric = "YymdHMSjeFT";
+        for (std::size_t i = 0; i < format.size(); ++i)
+        {
+            if (format[i] != '%')
+                continue;
+            if (++i == format.size() || numeric.find(format[i]) == std::string_view::npos)
+                return false;
+        }
+        return true;
     }
 
     // strftime returns 0 (buffer contents unspecified) when the result does not fit
@@ -147,25 +162,35 @@ std::string Clock::getLocalTimeStr(const std::string_view format) const
     auto nowTimeT = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     const auto fmt = format.empty() ? std::string_view(m_strFormat) : format;
     // strftime has one-second resolution, and a log call pays for localtime plus strftime (about 40% of a
-    // formatted record), so each thread keeps the last result. Limit: a time-zone change inside the same
-    // second is not seen until the next second.
+    // formatted record), so each thread keeps the last result. Only formats made of numeric conversions are kept:
+    // names (%B, %a, %Z ...) depend on the thread's locale, which can change inside the same second. The storage is
+    // plain arrays, so it has no destructor and stays usable from static destructors at exit. Limit: a time-zone
+    // change inside the same second is not seen until the next second.
+    constexpr std::size_t maxFormat = 32;
+    constexpr std::size_t maxText = 80;
     struct Cached
     {
-        std::time_t second = 0;
-        bool valid = false;
-        std::string format;
-        std::string text;
+        std::time_t second;
+        std::size_t formatLen;   // 0 = empty
+        std::size_t textLen;
+        char format[maxFormat];
+        char text[maxText];
     };
-    thread_local Cached cached;
-    if (cached.valid && cached.second == nowTimeT && cached.format == fmt)
-        return cached.text;
-    const auto localTimeTTm = toLocalTm(nowTimeT);
-    auto text = formatTm(fmt, localTimeTTm);
-    cached.valid = false;   // stays invalid if an assignment below throws
-    cached.format.assign(fmt);
-    cached.text = text;
-    cached.second = nowTimeT;
-    cached.valid = true;
+    thread_local Cached cached{};   // constant-initialized, trivially destructible
+    const bool cacheable = fmt.size() < maxFormat && isNumericOnlyFormat(fmt);
+    if (cacheable && cached.formatLen == fmt.size() && cached.second == nowTimeT
+        && std::memcmp(cached.format, fmt.data(), fmt.size()) == 0)
+        return std::string(cached.text, cached.textLen);
+    auto text = formatTm(fmt, toLocalTm(nowTimeT));
+    if (cacheable && text.size() <= maxText)
+    {
+        cached.formatLen = 0;   // never matches while the entry is being rewritten
+        std::memcpy(cached.format, fmt.data(), fmt.size());
+        std::memcpy(cached.text, text.data(), text.size());
+        cached.textLen = text.size();
+        cached.second = nowTimeT;
+        cached.formatLen = fmt.size();
+    }
     return text;
 }
 

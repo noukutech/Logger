@@ -39,6 +39,11 @@
 #include <thread>
 #include <future>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#ifndef _WIN32
+#include <locale.h>
+#endif
 
 using namespace logger;
 
@@ -395,13 +400,104 @@ TEST_F(ClockTests, localTimeStrCacheFollowsTheFormatAndTheSecond)
     EXPECT_NE(first, next) << "the cached text was returned after the second changed";
 }
 
-TEST_F(ClockTests, localTimeStrCacheIsPerThread)
+namespace
 {
-    Clock clock("%Y%m%d_%H%M%S");
-    const auto mine = clock.getLocalTimeStr();
-    std::string theirs;
-    std::thread t([&] { Clock c("%H"); (void)c.getLocalTimeStr(); theirs = clock.getLocalTimeStr(); });
-    t.join();
-    EXPECT_EQ(15u, theirs.size());
-    EXPECT_EQ(15u, mine.size());
+    std::string referenceLocal(const char* format)
+    {
+        const std::time_t now = std::time(nullptr);
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &now);
+#else
+        localtime_r(&now, &tmv);
+#endif
+        char buf[80];
+        const auto n = std::strftime(buf, sizeof buf, format, &tmv);
+        return std::string(buf, n);
+    }
 }
+
+// Threads hammering different numeric formats at once: every result must have its own format's shape and, taken
+// inside one second, equal an uncached strftime of that second. A shared cache would mix the formats up.
+TEST_F(ClockTests, localTimeStrCacheKeepsOneEntryPerThread)
+{
+    const char* formats[] = {"%Y", "%H%M%S", "%Y%m%d_%H%M%S", "%d"};
+    const std::size_t sizes[] = {4, 6, 15, 2};
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+        workers.emplace_back([&, t]
+        {
+            Clock clock(formats[t]);
+            for (int i = 0; i < 20000; ++i)
+            {
+                const auto before = referenceLocal(formats[t]);
+                const auto got = clock.getLocalTimeStr();
+                const auto after = referenceLocal(formats[t]);
+                if (got.size() != sizes[t] || (got != before && got != after))
+                    ++wrong;
+            }
+        });
+    for (auto& w : workers)
+        w.join();
+    EXPECT_EQ(0, wrong.load());
+}
+
+#ifndef _WIN32
+// Names depend on the thread's locale, which can change inside one second, so they must not be cached.
+TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
+{
+    locale_t de = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
+    if (de == nullptr)
+        GTEST_SKIP() << "de_DE.UTF-8 is not installed";
+    Clock clock("%B");
+    std::string inC, inDe;
+    for (int attempt = 0; attempt < 5; ++attempt)
+    {
+        const auto start = std::time(nullptr);
+        inC = clock.getLocalTimeStr();
+        const auto old = uselocale(de);
+        inDe = clock.getLocalTimeStr();
+        uselocale(old);
+        if (std::time(nullptr) == start)
+            break;   // both calls fell in one second
+    }
+    freelocale(de);
+    EXPECT_EQ(referenceLocal("%B"), inC);
+    // The German month name differs from the C one for every month except May ("Mai" vs "May") and similar, so compare
+    // with the reference taken under the same locale instead of the C one.
+    locale_t again = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
+    const auto old = uselocale(again);
+    const auto expectedDe = referenceLocal("%B");
+    uselocale(old);
+    freelocale(again);
+    EXPECT_EQ(expectedDe, inDe) << "a locale-dependent format was served from the cache";
+}
+
+namespace
+{
+    // Formats a timestamp from a static destructor, i.e. after the main thread's thread_local objects are gone
+    struct FormatAtExit
+    {
+        ~FormatAtExit()
+        {
+            Clock clock("%Y%m%d_%H%M%S");
+            if (clock.getLocalTimeStr().size() != 15)
+                std::_Exit(3);
+        }
+    };
+    FormatAtExit g_formatAtExit;
+}
+
+TEST_F(ClockTests, localTimeStrIsUsableFromStaticDestructors)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");   // the test process has watcher threads
+    EXPECT_EXIT(
+        {
+            Clock clock("%Y%m%d_%H%M%S");
+            (void)clock.getLocalTimeStr();   // prime this thread's cache, then exit so static destructors run
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
