@@ -448,6 +448,32 @@ TEST_F(ClockTests, localTimeStrCacheKeepsOneEntryPerThread)
 }
 
 #ifndef _WIN32
+// A zone change (tzset) must show at once even when the same format was cached a moment ago.
+TEST_F(ClockTests, localTimeStrFollowsAZoneChangeInsideOneSecond)
+{
+    const char* oldTz = std::getenv("TZ");
+    const std::string saved = oldTz ? oldTz : "";
+    Clock clock("%H");
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    std::string inUtc, inEst;
+    for (int attempt = 0; attempt < 5; ++attempt)
+    {
+        const auto start = std::time(nullptr);
+        setenv("TZ", "UTC0", 1);
+        tzset();
+        inUtc = clock.getLocalTimeStr();   // warms the cache
+        setenv("TZ", "EST5", 1);
+        tzset();
+        inEst = clock.getLocalTimeStr();
+        if (std::time(nullptr) == start)
+            break;
+    }
+    if (oldTz) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
+    tzset();
+    EXPECT_NE(inUtc, inEst) << "the cached text outlived a zone change";
+}
+
 // Names depend on the thread's locale, which can change inside one second, so they must not be cached.
 TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
 {
