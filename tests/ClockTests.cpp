@@ -457,21 +457,32 @@ TEST_F(ClockTests, localTimeStrFollowsAZoneChangeInsideOneSecond)
     setenv("TZ", "UTC0", 1);
     tzset();
     std::string inUtc, inEst;
-    for (int attempt = 0; attempt < 5; ++attempt)
+    std::time_t start = 0;
+    bool sameSecond = false;
+    for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
     {
-        const auto start = std::time(nullptr);
+        start = std::time(nullptr);
         setenv("TZ", "UTC0", 1);
         tzset();
         inUtc = clock.getLocalTimeStr();   // warms the cache
         setenv("TZ", "EST5", 1);
         tzset();
         inEst = clock.getLocalTimeStr();
-        if (std::time(nullptr) == start)
-            break;
+        sameSecond = std::time(nullptr) == start;   // both calls inside one second, where an epoch-second key would hit
     }
+    // References for the captured second, in each zone
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    const auto expectedUtc = referenceLocalAt("%H", start);
+    setenv("TZ", "EST5", 1);
+    tzset();
+    const auto expectedEst = referenceLocalAt("%H", start);
     if (oldTz) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
     tzset();
-    EXPECT_NE(inUtc, inEst) << "the cached text outlived a zone change";
+    if (!sameSecond)
+        GTEST_SKIP() << "no attempt finished inside one second";
+    EXPECT_EQ(expectedUtc, inUtc);
+    EXPECT_EQ(expectedEst, inEst) << "the cached text outlived a zone change";
 }
 
 // Names depend on the thread's locale, which can change inside one second, so they must not be cached.
