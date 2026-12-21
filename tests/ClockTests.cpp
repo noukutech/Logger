@@ -445,9 +445,14 @@ TEST_F(ClockTests, localTimeStrCacheKeepsOneEntryPerThread)
                 const auto got = clock.getLocalTimeStr();
                 const auto last = nowSecond();
                 // The call read some second in [first, last]; a stall can span several, so accept any of them
-                bool matches = false;
-                for (auto sec = first; sec <= last && !matches; ++sec)
+                // A wall-clock jump (last < first, or a window of many seconds) proves nothing about the value: check the shape only
+                bool matches = last < first || last - first > 5;
+                for (auto sec = first; !matches; ++sec)
+                {
                     matches = got == referenceLocalAt(formats[t], sec);
+                    if (sec == last)
+                        break;
+                }
                 if (got.size() != sizes[t] || !matches)
                     ++wrong;
             }
