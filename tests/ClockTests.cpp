@@ -402,9 +402,8 @@ TEST_F(ClockTests, localTimeStrCacheFollowsTheFormatAndTheSecond)
 
 namespace
 {
-    std::string referenceLocal(const char* format)
+    std::string referenceLocalAt(const char* format, const std::time_t now)
     {
-        const std::time_t now = std::time(nullptr);
         std::tm tmv{};
 #ifdef _WIN32
         localtime_s(&tmv, &now);
@@ -414,6 +413,11 @@ namespace
         char buf[80];
         const auto n = std::strftime(buf, sizeof buf, format, &tmv);
         return std::string(buf, n);
+    }
+
+    std::string referenceLocal(const char* format)
+    {
+        return referenceLocalAt(format, std::time(nullptr));
     }
 }
 
@@ -450,27 +454,29 @@ TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
     locale_t de = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
     if (de == nullptr)
         GTEST_SKIP() << "de_DE.UTF-8 is not installed";
-    // The month must be spelled differently in the two locales (not April, June ...), or the test proves nothing
-    const auto expectedC = referenceLocal("%B");
-    const auto old0 = uselocale(de);
-    const auto expectedDe = referenceLocal("%B");
-    uselocale(old0);
-    if (expectedC == expectedDe)
-    {
-        freelocale(de);
-        GTEST_SKIP() << "this month is spelled the same in C and de_DE: " << expectedC;
-    }
     Clock clock("%B");
     std::string inC, inDe;
+    std::time_t start = 0;
     bool sameSecond = false;
     for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
     {
-        const auto start = std::time(nullptr);
+        start = std::time(nullptr);
         inC = clock.getLocalTimeStr();
         const auto old = uselocale(de);
         inDe = clock.getLocalTimeStr();
         uselocale(old);
         sameSecond = std::time(nullptr) == start;   // both calls inside one second, where a cache would hit
+    }
+    // References come from the second the successful attempt ran in, so a month change between samples cannot matter
+    const auto expectedC = referenceLocalAt("%B", start);
+    const auto old0 = uselocale(de);
+    const auto expectedDe = referenceLocalAt("%B", start);
+    uselocale(old0);
+    // The month must be spelled differently in the two locales (not April, June ...), or the test proves nothing
+    if (expectedC == expectedDe)
+    {
+        freelocale(de);
+        GTEST_SKIP() << "this month is spelled the same in C and de_DE: " << expectedC;
     }
     freelocale(de);
     if (!sameSecond)
