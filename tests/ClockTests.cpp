@@ -402,6 +402,12 @@ TEST_F(ClockTests, localTimeStrCacheFollowsTheFormatAndTheSecond)
 
 namespace
 {
+    // The library reads system_clock; std::time() can use a coarser clock that lags it by milliseconds on Linux
+    std::time_t nowSecond()
+    {
+        return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    }
+
     std::string referenceLocalAt(const char* format, const std::time_t now)
     {
         std::tm tmv{};
@@ -417,7 +423,7 @@ namespace
 
     std::string referenceLocal(const char* format)
     {
-        return referenceLocalAt(format, std::time(nullptr));
+        return referenceLocalAt(format, nowSecond());
     }
 }
 
@@ -461,14 +467,14 @@ TEST_F(ClockTests, localTimeStrFollowsAZoneChangeInsideOneSecond)
     bool sameSecond = false;
     for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
     {
-        start = std::time(nullptr);
+        start = nowSecond();
         setenv("TZ", "UTC0", 1);
         tzset();
         inUtc = clock.getLocalTimeStr();   // warms the cache
         setenv("TZ", "EST5", 1);
         tzset();
         inEst = clock.getLocalTimeStr();
-        sameSecond = std::time(nullptr) == start;   // both calls inside one second, where an epoch-second key would hit
+        sameSecond = nowSecond() == start;   // both calls inside one second, where an epoch-second key would hit
     }
     // References for the captured second, in each zone
     setenv("TZ", "UTC0", 1);
@@ -497,12 +503,12 @@ TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
     bool sameSecond = false;
     for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
     {
-        start = std::time(nullptr);
+        start = nowSecond();
         inC = clock.getLocalTimeStr();
         const auto old = uselocale(de);
         inDe = clock.getLocalTimeStr();
         uselocale(old);
-        sameSecond = std::time(nullptr) == start;   // both calls inside one second, where a cache would hit
+        sameSecond = nowSecond() == start;   // both calls inside one second, where a cache would hit
     }
     // References come from the second the successful attempt ran in, so a month change between samples cannot matter
     const auto expectedC = referenceLocalAt("%B", start);

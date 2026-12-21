@@ -71,7 +71,8 @@ namespace
         {
             if (format[i] != '%')
                 continue;
-            if (++i == format.size() || numeric.find(format[i]) == std::string_view::npos)
+            ++i;
+            if (i == format.size() || numeric.find(format[i]) == std::string_view::npos)
                 return false;
         }
         return true;
