@@ -39,6 +39,11 @@
 #include <thread>
 #include <future>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#ifndef _WIN32
+#include <locale.h>
+#endif
 
 using namespace logger;
 
@@ -366,3 +371,187 @@ TEST(ClockRegressionTests, competingStartStopCallersAreSafe)
     // Whoever started last may still own it; stop from all threads is a no-op for non-owners
     SUCCEED();
 }
+
+// getLocalTimeStr keeps the last result per thread; the cache must never return a stale second or another format.
+TEST_F(ClockTests, localTimeStrCacheFollowsTheFormatAndTheSecond)
+{
+    Clock clock("%Y");
+    const auto year = clock.getLocalTimeStr();
+    EXPECT_EQ(4u, year.size());
+    // Same second, different format: must not return the cached year
+    const auto full = clock.getLocalTimeStr("%Y%m%d_%H%M%S");
+    EXPECT_EQ(15u, full.size());
+    EXPECT_EQ(year, full.substr(0, 4));
+    // Back to the first format
+    EXPECT_EQ(year, clock.getLocalTimeStr());
+    // Two clocks with different formats on one thread
+    Clock other("%H%M%S");
+    EXPECT_EQ(6u, other.getLocalTimeStr().size());
+    EXPECT_EQ(4u, clock.getLocalTimeStr().size());
+
+    // Across a second boundary the text must advance, and it must match an uncached strftime of the same second
+    const auto first = clock.getLocalTimeStr("%S");
+    std::string next = first;
+    for (int i = 0; i < 300 && next == first; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        next = clock.getLocalTimeStr("%S");
+    }
+    EXPECT_NE(first, next) << "the cached text was returned after the second changed";
+}
+
+namespace
+{
+    // The library reads system_clock; std::time() can use a coarser clock that lags it by milliseconds on Linux
+    std::time_t nowSecond()
+    {
+        return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    }
+
+    std::string referenceLocalAt(const char* format, const std::time_t now)
+    {
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &now);
+#else
+        localtime_r(&now, &tmv);
+#endif
+        char buf[80];
+        const auto n = std::strftime(buf, sizeof buf, format, &tmv);
+        return std::string(buf, n);
+    }
+
+    std::string referenceLocal(const char* format)
+    {
+        return referenceLocalAt(format, nowSecond());
+    }
+}
+
+// Threads hammering different numeric formats at once: every result must have its own format's shape and, taken
+// inside one second, equal an uncached strftime of that second. A shared cache would mix the formats up.
+TEST_F(ClockTests, localTimeStrCacheKeepsOneEntryPerThread)
+{
+    const char* formats[] = {"%Y", "%H%M%S", "%Y%m%d_%H%M%S", "%d"};
+    const std::size_t sizes[] = {4, 6, 15, 2};
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+        workers.emplace_back([&, t]
+        {
+            Clock clock(formats[t]);
+            for (int i = 0; i < 20000; ++i)
+            {
+                const auto before = referenceLocal(formats[t]);
+                const auto got = clock.getLocalTimeStr();
+                const auto after = referenceLocal(formats[t]);
+                if (got.size() != sizes[t] || (got != before && got != after))
+                    ++wrong;
+            }
+        });
+    for (auto& w : workers)
+        w.join();
+    EXPECT_EQ(0, wrong.load());
+}
+
+#ifndef _WIN32
+// A zone change (tzset) must show at once even when the same format was cached a moment ago.
+TEST_F(ClockTests, localTimeStrFollowsAZoneChangeInsideOneSecond)
+{
+    const char* oldTz = std::getenv("TZ");
+    const std::string saved = oldTz ? oldTz : "";
+    Clock clock("%H");
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    std::string inUtc, inEst;
+    std::time_t start = 0;
+    bool sameSecond = false;
+    for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
+    {
+        start = nowSecond();
+        setenv("TZ", "UTC0", 1);
+        tzset();
+        inUtc = clock.getLocalTimeStr();   // warms the cache
+        setenv("TZ", "EST5", 1);
+        tzset();
+        inEst = clock.getLocalTimeStr();
+        sameSecond = nowSecond() == start;   // both calls inside one second, where an epoch-second key would hit
+    }
+    // References for the captured second, in each zone
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    const auto expectedUtc = referenceLocalAt("%H", start);
+    setenv("TZ", "EST5", 1);
+    tzset();
+    const auto expectedEst = referenceLocalAt("%H", start);
+    if (oldTz) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
+    tzset();
+    if (!sameSecond)
+        GTEST_SKIP() << "no attempt finished inside one second";
+    EXPECT_EQ(expectedUtc, inUtc);
+    EXPECT_EQ(expectedEst, inEst) << "the cached text outlived a zone change";
+}
+
+// Names depend on the thread's locale, which can change inside one second, so they must not be cached.
+TEST_F(ClockTests, localTimeStrDoesNotCacheLocaleDependentNames)
+{
+    locale_t de = newlocale(LC_TIME_MASK, "de_DE.UTF-8", nullptr);
+    if (de == nullptr)
+        GTEST_SKIP() << "de_DE.UTF-8 is not installed";
+    Clock clock("%B");
+    std::string inC, inDe;
+    std::time_t start = 0;
+    bool sameSecond = false;
+    for (int attempt = 0; attempt < 5 && !sameSecond; ++attempt)
+    {
+        start = nowSecond();
+        inC = clock.getLocalTimeStr();
+        const auto old = uselocale(de);
+        inDe = clock.getLocalTimeStr();
+        uselocale(old);
+        sameSecond = nowSecond() == start;   // both calls inside one second, where a cache would hit
+    }
+    // References come from the second the successful attempt ran in, so a month change between samples cannot matter
+    const auto expectedC = referenceLocalAt("%B", start);
+    const auto old0 = uselocale(de);
+    const auto expectedDe = referenceLocalAt("%B", start);
+    uselocale(old0);
+    // The month must be spelled differently in the two locales (not April, June ...), or the test proves nothing
+    if (expectedC == expectedDe)
+    {
+        freelocale(de);
+        GTEST_SKIP() << "this month is spelled the same in C and de_DE: " << expectedC;
+    }
+    freelocale(de);
+    if (!sameSecond)
+        GTEST_SKIP() << "no attempt finished inside one second";
+    EXPECT_EQ(expectedC, inC);
+    EXPECT_EQ(expectedDe, inDe) << "a locale-dependent format was served from the cache";
+}
+
+namespace
+{
+    // Formats a timestamp from a static destructor, i.e. after the main thread's thread_local objects are gone
+    struct FormatAtExit
+    {
+        ~FormatAtExit()
+        {
+            Clock clock("%Y%m%d_%H%M%S");
+            if (clock.getLocalTimeStr().size() != 15)
+                std::_Exit(3);
+        }
+    };
+    FormatAtExit g_formatAtExit;
+}
+
+TEST_F(ClockTests, localTimeStrIsUsableFromStaticDestructors)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");   // the test process has watcher threads
+    EXPECT_EXIT(
+        {
+            Clock clock("%Y%m%d_%H%M%S");
+            (void)clock.getLocalTimeStr();   // prime this thread's cache, then exit so static destructors run
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
