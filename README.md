@@ -205,6 +205,10 @@ A record larger than the whole queue bound can never fit, so it is dropped and c
 
 By default every record is written. Call `logger::setLogLevel(LOG_TYPE::LOG_WARN)` (any thread, any time) to write only records of that severity or higher. Severity, lowest first: `LOG_DBG`, `LOG_INFO`, `LOG_IMP`, `LOG_WARN`, `LOG_ERR`, then `LOG_FATAL` and `LOG_ASSERT`, which are never filtered. `LOG_ENTRY`, `LOG_EXIT` and `LOG_LIST` count as `LOG_INFO`. `setLogLevel(LOG_TYPE::LOG_DEFAULT)` writes everything again. The logging macros test the level with one relaxed atomic load before evaluating any argument, so a filtered `LOG_INFO("{}", expensive())` does not call `expensive()`. The level is process wide (stored in the library, so modules built with hidden symbol visibility still share it) and is not set by the build; `LOG_DBG` stays additionally compiled out without `DEBUG`.
 
+### Timestamp cache
+
+Each thread keeps the last formatted local timestamp and reuses it while the local calendar fields (year, month, day, hour, minute, second) are unchanged. `localtime_r` still runs on every call, so a `tzset()` or `TZ` change shows at once; the cache only saves the `strftime` call. It applies only to formats made of numeric conversions (`%Y %y %m %d %H %M %S %j %e %F %T`); any other conversion, such as a month or weekday name that depends on the locale, is formatted on every call. There is nothing to configure. The gain has not been measured since the cache was keyed on calendar fields.
+
 ## Tests
 
 The library has numerous unit tests that use the `Google Test` framework. Build and run them with CMake:
