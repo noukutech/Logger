@@ -441,10 +441,19 @@ TEST_F(ClockTests, localTimeStrCacheKeepsOneEntryPerThread)
             Clock clock(formats[t]);
             for (int i = 0; i < 20000; ++i)
             {
-                const auto before = referenceLocal(formats[t]);
+                const auto first = nowSecond();
                 const auto got = clock.getLocalTimeStr();
-                const auto after = referenceLocal(formats[t]);
-                if (got.size() != sizes[t] || (got != before && got != after))
+                const auto last = nowSecond();
+                // The call read some second in [first, last]; a stall can span several, so accept any of them
+                // A wall-clock jump (last < first, or a window of many seconds) proves nothing about the value: check the shape only
+                bool matches = last < first || last - first > 5;
+                for (auto sec = first; !matches; ++sec)
+                {
+                    matches = got == referenceLocalAt(formats[t], sec);
+                    if (sec == last)
+                        break;
+                }
+                if (got.size() != sizes[t] || !matches)
                     ++wrong;
             }
         });
