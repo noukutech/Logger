@@ -49,6 +49,24 @@ namespace logger
     /// element with c_str(): like the old fixed array, a chunk ends at its first '\0'.
     using BufferQ = std::queue<std::string>;
 
+    /// What push() does when the queue holds maxQueuedBytes and a record does not fit.
+    enum class OverflowPolicy
+    {
+        DropNewest,   ///< Never stall the caller: discard the new record and count it (getDroppedRecordCount()).
+        Block         ///< Back pressure: the caller waits until the watcher has drained the queue.
+    };
+
+    /**
+     * Bounds for the in-memory queue (P4/P5/P6). A zero limit means unlimited, which is the default, so
+     * nothing changes until a caller sets them.
+     */
+    struct QueueLimits
+    {
+        std::size_t maxQueuedBytes = 0;   ///< Bytes waiting for the watcher. A record larger than this can never fit and is dropped under either policy.
+        std::size_t maxRecordBytes = 0;   ///< Longer records are cut at a UTF-8 boundary and end in "...[truncated]"; a limit shorter than the marker cuts without it, and a record with no whole character inside the limit is dropped and counted.
+        OverflowPolicy policy = OverflowPolicy::DropNewest;
+    };
+
     class LoggingOps
     {
         public:
@@ -114,7 +132,8 @@ namespace logger
              * Bypasses the queue and calls writeToOutStreamObject() on the calling thread, so the
              * result belongs to this record alone (not to any other queued batch). Used by the
              * fatal/assert paths after flush(), right before the process terminates. A failure is
-             * also added to the exception list. File rotation is not applied to this record.
+             * also added to the exception list. File rotation is not applied to this record; the
+             * record length limit is.
              *
              * @param [in] record The formatted record.
              * @return true if the sink reported no error for this record.
@@ -138,6 +157,17 @@ namespace logger
                 else
                     m_excpPtrVec.emplace_back(excpPtr);
             }
+
+            /**
+             * @brief Bound the queue and the record length; see QueueLimits. Thread safe, may be called at any time.
+             * Records already queued are kept even if they exceed the new bound.
+             */
+            void setQueueLimits(const QueueLimits& limits);
+
+            /// Records discarded (queue full, larger than the queue bound, or no whole character inside maxRecordBytes) since the object was created.
+            inline std::uint64_t getDroppedRecordCount() const noexcept     { return m_recordsDropped.load(); }
+            /// Records cut to maxRecordBytes since the object was created.
+            inline std::uint64_t getTruncatedRecordCount() const noexcept   { return m_recordsTruncated.load(); }
 
             /// How many exceptions were counted but not stored because maxStoredExceptions was reached.
             inline std::size_t getDroppedExceptionCount()                          { std::scoped_lock<std::mutex> lock(m_excpMtx); return m_excpDropped; }
@@ -474,6 +504,12 @@ namespace logger
             void stopWatcher();
 
             BufferQ m_DataRecords;
+            std::size_t m_queuedBytes = 0;                    ///< Bytes in m_DataRecords; guarded by m_DataRecordsMtx.
+            std::size_t m_maxQueuedBytes = 0;                 ///< 0 = unlimited; guarded by m_DataRecordsMtx.
+            OverflowPolicy m_overflowPolicy = OverflowPolicy::DropNewest;   ///< Guarded by m_DataRecordsMtx.
+            std::atomic<std::size_t> m_maxRecordBytes{0};     ///< 0 = unlimited; read on every write().
+            std::atomic<std::uint64_t> m_recordsDropped{0};
+            std::atomic<std::uint64_t> m_recordsTruncated{0};
             std::mutex m_DataRecordsMtx;
             std::condition_variable m_DataRecordsCv;
             std::atomic_bool m_dataReady;

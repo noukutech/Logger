@@ -25,6 +25,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 using namespace logger;
@@ -398,6 +403,19 @@ TEST(TerminalRecordTest, olderBatchFailureDoesNotMarkTerminalRecordFailed)
     EXPECT_GT(sink.failureCount(), 0u);   // the older batch did fail
 }
 
+// The record cap bounds the sink write; the emergency stderr copy of a record the sink could not store stays whole.
+TEST(TerminalRecordTest, failedTerminalWriteWithTheRecordCapStillCopiesTheWholeRecordToStderr)
+{
+    ContentFailSink sink(/*failAll=*/true);
+    QueueLimits l;
+    l.maxRecordBytes = 20;
+    sink.setQueueLimits(l);
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(persistTerminalRecord(sink, "terminal-" + std::string(100, 'z')));
+    const auto err = testing::internal::GetCapturedStderr();
+    EXPECT_NE(std::string::npos, err.find(std::string(100, 'z'))) << "the stderr copy was cut by the record cap";
+}
+
 TEST(TerminalRecordTest, failedTerminalWriteIsReported)
 {
     ContentFailSink sink(/*failAll=*/true);
@@ -447,6 +465,8 @@ namespace
                 std::scoped_lock<std::mutex> l(m_DataRecordsMtx);
                 return m_pushedSeq - m_writtenSeq == m_DataRecords.size();
             }
+            std::size_t queuedBytes() { std::scoped_lock<std::mutex> l(m_DataRecordsMtx); return m_queuedBytes; }
+            std::size_t queuedRecords() { std::scoped_lock<std::mutex> l(m_DataRecordsMtx); return m_DataRecords.size(); }
         protected:
             void writeDataTo(const std::string_view data) override { push(data); }
             void writeToOutStreamObject(BufferQ&& dataQueue, std::exception_ptr&) override
@@ -612,6 +632,8 @@ TEST(LoggingOpsFaultTest, partialPushStillCountsStoredChunks)
     EXPECT_THROW(sink.write(std::string_view(big)), std::bad_alloc);
     t_failAfterChunkAllocs = -1;
     EXPECT_TRUE(sink.accountingConsistent()) << "stored chunks were not counted as accepted";
+    // The chunks stored before the throw are full-size; their bytes must be in the queue's byte count
+    EXPECT_EQ(sink.queuedRecords() * (bufferSize - 1), sink.queuedBytes()) << "stored chunks were not counted in the queued bytes";
 
     sink.write(std::string_view("after-partial-push"));
     sink.flush();
@@ -644,3 +666,439 @@ TEST(LoggingOpsFaultTest, partialPushPastThresholdWakesWatcher)
     EXPECT_TRUE(drained) << "watcher was not woken after a partial push crossed the threshold";
 }
 #endif  // LOGGER_TEST_SANITIZED
+
+// ---- Item 6: bounded queue, overflow policy, maximum record length ----
+namespace
+{
+    // GatedSink that leaves no drop counter or exception behind, so its destructor writes no report file
+    class QuietGate : public GatedSink
+    {
+        public:
+            ~QuietGate() override
+            {
+                release();
+                stopWatcher();
+                m_recordsDropped = 0;
+                std::scoped_lock<std::mutex> lock(m_excpMtx);
+                m_excpPtrVec.clear();
+            }
+    };
+
+    class QuietCounter : public CountingSink
+    {
+        public:
+            ~QuietCounter() override { stopWatcher(); m_recordsDropped = 0; }
+    };
+
+    // Exposes the three configuration fields under the queue mutex
+    class ConfigSink : public LoggingOps
+    {
+        public:
+            ConfigSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~ConfigSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "ConfigSink"; }
+            QueueLimits config()
+            {
+                std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+                return limits(m_maxQueuedBytes, m_maxRecordBytes.load(), m_overflowPolicy);
+            }
+        protected:
+            void writeDataTo(const std::string_view data) override { push(data); }
+            void writeToOutStreamObject(BufferQ&&, std::exception_ptr&) override {}
+        private:
+            static QueueLimits limits(const size_t q, const size_t r, const OverflowPolicy p) { QueueLimits l; l.maxQueuedBytes = q; l.maxRecordBytes = r; l.policy = p; return l; }
+    };
+
+    // Calls writeRecordNow and keeps what the sink was asked to write
+    class NowSink : public LoggingOps
+    {
+        public:
+            NowSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~NowSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "NowSink"; }
+            bool now(const std::string& record) { return writeRecordNow(record); }
+            std::vector<std::string> out;
+        protected:
+            void writeDataTo(const std::string_view data) override { push(data); }
+            void writeToOutStreamObject(BufferQ&& q, std::exception_ptr&) override
+            {
+                while (!q.empty()) { out.emplace_back(q.front()); q.pop(); }
+            }
+    };
+
+    // Records what write() hands to writeDataTo (after truncation), without queueing
+    class CaptureSink : public LoggingOps
+    {
+        public:
+            CaptureSink() { m_watcher = std::thread([this]() { keepWatchAndPull(); }); }
+            ~CaptureSink() override { stopWatcher(); }
+            const std::string getClassId() const override { return "CaptureSink"; }
+            std::vector<std::string> captured;
+            void forgetDrops() { m_recordsDropped = 0; }
+
+        protected:
+            void writeDataTo(const std::string_view data) override { captured.emplace_back(data); }
+            void writeToOutStreamObject(BufferQ&&, std::exception_ptr&) override {}
+    };
+
+    QueueLimits limits(const size_t queued, const size_t record, const OverflowPolicy policy)
+    {
+        QueueLimits l;
+        l.maxQueuedBytes = queued;
+        l.maxRecordBytes = record;
+        l.policy = policy;
+        return l;
+    }
+
+    // Writes ten 40-byte records per thread and counts the ones accepted
+    struct Producers
+    {
+        std::atomic<int> accepted{0};
+        std::vector<std::future<void>> done;
+
+        void start(QuietGate& sink, const int threads = 1)
+        {
+            for (int t = 0; t < threads; ++t)
+                done.push_back(std::async(std::launch::async, [this, &sink]
+                {
+                    for (int i = 0; i < 10; ++i)
+                    {
+                        sink.write(std::string(40, 'a' + i));
+                        ++accepted;
+                    }
+                }));
+        }
+
+        // With the writer gated: 2 records fill the 100-byte bound, the watcher takes them into the gate, 2 more fill it
+        // again, and everything after is blocked. Waits for that state instead of sleeping a fixed time, so a slow runner
+        // is not mistaken for a failure; fewer than 4 accepted means producers are not woken when the watcher pops a batch.
+        bool blockedBehindTheGate()
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (accepted.load() < 4 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(1ms);
+            std::this_thread::sleep_for(100ms);   // and it stays there
+            return accepted.load() == 4 && !anyDone();
+        }
+
+        bool anyDone()
+        {
+            for (auto& f : done)
+                if (f.wait_for(0ms) == std::future_status::ready)
+                    return true;
+            return false;
+        }
+
+        bool allDoneWithin(const std::chrono::seconds limit)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + limit;
+            for (auto& f : done)
+                if (f.wait_until(deadline) != std::future_status::ready)
+                    return false;
+            return true;
+        }
+    };
+
+    // Declared after the producers, so it runs first when a failed assertion leaves the test early: it opens the gate and
+    // shuts the sink down, which also releases blocked producers, so the futures can finish instead of hanging the run.
+    struct Unstall
+    {
+        QuietGate& sink;
+        ~Unstall() { sink.release(); sink.shutdown(); }
+    };
+
+    // Process CPU time (user + system); std::clock() is wall time on Windows UCRT, so it cannot show idleness there
+    double processCpuMs()
+    {
+#ifdef _WIN32
+        FILETIME created, exited, kernel, user;
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+        const auto ms = [](const FILETIME& f)
+        { return static_cast<double>((static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 10000.0; };
+        return ms(kernel) + ms(user);
+#else
+        rusage ru{};
+        getrusage(RUSAGE_SELF, &ru);
+        const auto ms = [](const timeval& t) { return 1000.0 * static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) / 1000.0; };
+        return ms(ru.ru_utime) + ms(ru.ru_stime);
+#endif
+    }
+}
+
+TEST(LoggingOpsBoundTest, dropNewestDiscardsAndCountsWhenTheQueueIsFull)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    for (int i = 0; i < 10; ++i)
+        sink.write(std::string(40, 'a' + i));
+    EXPECT_GE(sink.getDroppedRecordCount(), 1u) << "the third 40-byte record cannot fit in 100 bytes";
+    sink.release();
+    sink.flush();
+    EXPECT_EQ(10u, sink.written.load() + sink.getDroppedRecordCount()) << "a record was neither written nor counted as dropped";
+}
+
+TEST(LoggingOpsBoundTest, blockPolicyHoldsTheProducerUntilTheWatcherDrains)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate()) << "the producer was not held back by the full queue, accepted " << producers.accepted.load();
+    sink.release();
+    ASSERT_TRUE(producers.allDoneWithin(10s)) << "the producer never resumed after the queue drained";
+    sink.flush();
+    EXPECT_EQ(10u, sink.written.load());
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, shutdownReleasesABlockedProducer)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
+    std::thread stopper([&] { sink.shutdown(); });   // joins the watcher, which is held by the gate
+    const bool released = producers.allDoneWithin(10s);
+    sink.release();
+    stopper.join();
+    EXPECT_TRUE(released) << "a blocked producer was not released by shutdown";
+}
+
+// The byte count restarts when the watcher takes a batch: after a flush the whole bound is free again.
+TEST(LoggingOpsBoundTest, theBoundIsFreeAgainAfterTheWatcherDrains)
+{
+    CountingSink sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    sink.write(std::string(40, 'a'));
+    sink.write(std::string(40, 'b'));
+    sink.flush();
+    sink.write(std::string(40, 'c'));
+    sink.write(std::string(40, 'd'));   // 80 queued again: fits; a stale byte count would drop it
+    sink.flush();
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+    EXPECT_EQ(4u, sink.written.load());
+}
+
+// A record larger than the whole bound can never fit: it is dropped and counted at once, never copied in, never waited for.
+TEST(LoggingOpsBoundTest, aRecordLargerThanTheWholeBoundIsDroppedUnderEitherPolicy)
+{
+    for (const auto policy : {OverflowPolicy::Block, OverflowPolicy::DropNewest})
+    {
+        QuietCounter sink;
+        sink.setQueueLimits(limits(10, 0, policy));
+        auto done = std::async(std::launch::async, [&] { sink.write(std::string(100, 'x')); sink.write("ok"); sink.flush(); });
+        if (done.wait_for(10s) != std::future_status::ready)
+        {
+            ADD_FAILURE() << "an oversized record waited forever";
+            sink.shutdown();
+            done.wait();
+            return;
+        }
+        EXPECT_EQ(1u, sink.written.load()) << "only the record that fits may be written";
+        EXPECT_EQ(1u, sink.getDroppedRecordCount());
+    }
+}
+
+// A producer blocked under Block must follow a later switch to DropNewest even though the writer is still stalled.
+TEST(LoggingOpsBoundTest, aBlockedProducerFollowsASwitchToDropNewest)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+    EXPECT_TRUE(producers.allDoneWithin(10s)) << "the producer stayed blocked after the switch to DropNewest";
+    EXPECT_GE(sink.getDroppedRecordCount(), 1u);
+}
+
+// Concurrent setters must publish one complete configuration at a time, never a mix of two.
+TEST(LoggingOpsBoundTest, concurrentSettersPublishOneCompleteConfigurationAtATime)
+{
+    ConfigSink sink;
+    const auto a = limits(1000, 100, OverflowPolicy::Block);
+    const auto b = limits(2000, 200, OverflowPolicy::DropNewest);
+    const auto same = [](const QueueLimits& x, const QueueLimits& y)
+    { return x.maxQueuedBytes == y.maxQueuedBytes && x.maxRecordBytes == y.maxRecordBytes && x.policy == y.policy; };
+    std::atomic<bool> go{false}, stop{false};
+    std::atomic<int> mixed{0};
+    auto spin = [&](const QueueLimits& l) { while (!go) {} for (int i = 0; i < 20000; ++i) sink.setQueueLimits(l); };
+    std::thread t1(spin, std::cref(a)), t2(spin, std::cref(b));
+    std::thread reader([&]
+    {
+        while (!go) {}
+        while (!stop)
+        {
+            const auto got = sink.config();
+            // The record cap lives outside the mutex's guarded fields but is written inside it, so a locked read sees a pair
+            if (!same(got, a) && !same(got, b) && (got.maxQueuedBytes != 0 || got.maxRecordBytes != 0))
+                ++mixed;
+        }
+    });
+    go = true;
+    t1.join();
+    t2.join();
+    stop = true;
+    reader.join();
+    EXPECT_EQ(0, mixed.load()) << "a reader saw a mix of two configurations";
+}
+
+namespace
+{
+    // GatedSink that can start shutdown and lift the bound in one critical section
+    class ShutGate : public QuietGate
+    {
+        public:
+            void shutdownAndUnbound()
+            {
+                {
+                    std::scoped_lock<std::mutex> lock(m_DataRecordsMtx);
+                    m_shutAndExit = true;
+                    m_maxQueuedBytes = 0;   // space is "free" and shutdown is set when the producer wakes
+                }
+                m_DataRecordsCv.notify_all();
+            }
+    };
+}
+
+// A blocked producer woken to find free space *and* a shutdown must be rejected, not enqueued behind an exited watcher.
+TEST(LoggingOpsBoundTest, aBlockedProducerWokenByFreedSpaceDuringShutdownIsRejected)
+{
+    ShutGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink);
+    ASSERT_TRUE(producers.blockedBehindTheGate());
+    sink.shutdownAndUnbound();
+    ASSERT_TRUE(producers.allDoneWithin(10s));
+    sink.release();
+    sink.shutdown();
+    EXPECT_EQ(4u, sink.written.load()) << "records submitted after shutdown started were enqueued";
+}
+
+// Two producers blocked behind a stalled writer must sleep, not wake each other in a loop.
+TEST(LoggingOpsBoundTest, blockedProducersDoNotBurnCpuWhileTheWriterIsStalled)
+{
+    QuietGate sink;
+    sink.setQueueLimits(limits(100, 0, OverflowPolicy::Block));
+    Producers producers;
+    Unstall unstall{sink};
+    producers.start(sink, 2);
+    ASSERT_TRUE(producers.blockedBehindTheGate()) << "accepted " << producers.accepted.load();
+    const auto cpu0 = processCpuMs();
+    std::this_thread::sleep_for(600ms);
+    const auto cpuMs = processCpuMs() - cpu0;
+    EXPECT_LT(cpuMs, 150.0) << "blocked producers spun for " << cpuMs << " ms of CPU in 600 ms";
+    sink.release();
+    EXPECT_TRUE(producers.allDoneWithin(10s));
+}
+
+// The record limit applies to the synchronous fatal/assert path too.
+TEST(LoggingOpsBoundTest, writeRecordNowHonoursTheRecordLimit)
+{
+    NowSink sink;
+    sink.setQueueLimits(limits(0, 40, OverflowPolicy::DropNewest));
+    EXPECT_TRUE(sink.now(std::string(100, 'x')));
+    ASSERT_EQ(1u, sink.out.size());
+    EXPECT_EQ(40u, sink.out[0].size());
+    EXPECT_EQ("...[truncated]", sink.out[0].substr(26));
+    EXPECT_EQ(1u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, aLimitEqualToTheMarkerKeepsTheMarkerAlone)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 14, OverflowPolicy::DropNewest));
+    sink.write(std::string(50, 'x'));
+    ASSERT_EQ(1u, sink.captured.size());
+    EXPECT_EQ("...[truncated]", sink.captured[0]);
+}
+
+TEST(LoggingOpsBoundTest, aLimitWithNoRoomForAWholeCharacterDropsAndCountsTheRecord)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 1, OverflowPolicy::DropNewest));
+    sink.write("\xC3\xA9\xC3\xA9");   // two 2-byte characters; one byte fits no character
+    EXPECT_TRUE(sink.captured.empty());
+    EXPECT_EQ(1u, sink.getDroppedRecordCount());
+    EXPECT_EQ(0u, sink.getTruncatedRecordCount());
+    sink.forgetDrops();   // keep the destructor from writing a report file
+}
+
+TEST(LoggingOpsBoundTest, defaultLimitsChangeNothing)
+{
+    CountingSink sink;
+    for (int i = 0; i < 2000; ++i)
+        sink.write(std::string(200, 'x'));
+    sink.flush();
+    EXPECT_EQ(2000u, sink.written.load());
+    EXPECT_EQ(0u, sink.getDroppedRecordCount());
+    EXPECT_EQ(0u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, longRecordsAreTruncatedWithAMarker)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 40, OverflowPolicy::DropNewest));
+    sink.write(std::string(100, 'x'));
+    sink.write(std::string(40, 'y'));   // exactly at the limit: untouched
+    sink.write(std::string("short"));
+    ASSERT_EQ(3u, sink.captured.size());
+    EXPECT_EQ(40u, sink.captured[0].size());
+    EXPECT_EQ("...[truncated]", sink.captured[0].substr(40 - 14));
+    EXPECT_EQ(std::string(40, 'y'), sink.captured[1]);
+    EXPECT_EQ("short", sink.captured[2]);
+    EXPECT_EQ(1u, sink.getTruncatedRecordCount());
+}
+
+TEST(LoggingOpsBoundTest, truncationNeverSplitsAUtf8Sequence)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 41, OverflowPolicy::DropNewest));
+    std::string text;
+    for (int i = 0; i < 60; ++i)
+        text += "\xC3\xA9";   // 2-byte 'e acute', 120 bytes
+    sink.write(text);
+    ASSERT_EQ(1u, sink.captured.size());
+    const auto& out = sink.captured[0];
+    ASSERT_GT(out.size(), 14u);
+    const auto body = out.substr(0, out.size() - 14);
+    EXPECT_EQ("...[truncated]", out.substr(out.size() - 14));
+    EXPECT_EQ(0u, body.size() % 2) << "a 2-byte sequence was cut in half";
+    for (size_t i = 0; i < body.size(); i += 2)
+        EXPECT_EQ("\xC3\xA9", body.substr(i, 2));
+}
+
+TEST(LoggingOpsBoundTest, aLimitShorterThanTheMarkerCutsWithoutIt)
+{
+    CaptureSink sink;
+    sink.setQueueLimits(limits(0, 10, OverflowPolicy::DropNewest));
+    sink.write(std::string(50, 'x'));
+    ASSERT_EQ(1u, sink.captured.size());
+    EXPECT_EQ(std::string(10, 'x'), sink.captured[0]);
+}
+
+#ifndef _WIN32
+// The number of dropped records reaches the exception log, so loss is never silent.
+TEST(LoggingOpsBoundTest, droppedRecordsAreReportedInTheExceptionLog)
+{
+    SecDir sd;
+    const auto oldCwd = std::filesystem::current_path();
+    struct Restore { std::filesystem::path p; ~Restore() { std::error_code ec; std::filesystem::current_path(p, ec); } } restore{oldCwd};
+    std::filesystem::current_path(sd.dir);
+    {
+        GatedSink sink;
+        sink.setQueueLimits(limits(100, 0, OverflowPolicy::DropNewest));
+        for (int i = 0; i < 10; ++i)
+            sink.write(std::string(40, 'a' + i));
+        ASSERT_GE(sink.getDroppedRecordCount(), 1u);
+        sink.release();
+    }
+    EXPECT_NE(std::string::npos, slurp(sd.dir / "LoggingExceptionsList.txt").find("log records were dropped (queue full, or record limit too small)"));
+}
+#endif

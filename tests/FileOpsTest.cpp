@@ -1127,6 +1127,31 @@ TEST(FileOpsArchiveTest, maxArchivesKeepsOnlyTheNewestInTheArchiveDirectory)
     EXPECT_FALSE(oldestKept) << "the oldest archive was kept while newer ones were deleted";
 }
 
+// The built-in file sink flushes before it queues a record, so with queue bounds set nothing is lost and the lines are intact;
+// the record limit applies to what the file receives.
+TEST(FileOpsArchiveTest, queueBoundsAndRecordLimitApplyToTheFileSink)
+{
+    ArchiveDir ad;
+    {
+        FileOps file(1 << 20, "app.log", ad.dir.string());
+        QueueLimits l;
+        l.maxQueuedBytes = 64;
+        l.maxRecordBytes = 30;
+        l.policy = OverflowPolicy::DropNewest;
+        file.setQueueLimits(l);
+        for (int i = 0; i < 200; ++i)
+            file.write("record_" + std::to_string(i));
+        file.write(std::string(100, 'x'));
+        file.flush();
+        EXPECT_EQ(0u, file.getDroppedRecordCount()) << "the file sink flushes per record, so the bound is never hit by one producer";
+        EXPECT_EQ(1u, file.getTruncatedRecordCount());
+    }
+    const auto text = slurpFile(ad.dir / "app.log");
+    EXPECT_NE(std::string::npos, text.find("record_0\n"));
+    EXPECT_NE(std::string::npos, text.find("record_199\n"));
+    EXPECT_NE(std::string::npos, text.find(std::string(16, 'x') + "...[truncated]\n"));
+}
+
 // Default (no cap) keeps every archive beside the log file: layout and behaviour unchanged.
 TEST(FileOpsArchiveTest, noCapKeepsEveryArchiveBesideTheLog)
 {

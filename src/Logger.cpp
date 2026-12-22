@@ -56,6 +56,12 @@ using namespace logger;
         return std::string();   // documented fallback; dereferencing cend() was UB
 }
 
+/*static*/ std::atomic<int>& Logger::minLogRankStorage() noexcept
+{
+    static std::atomic<int> rank{0};   // 0 = everything; constant initialization, no order hazard
+    return rank;
+}
+
 /*static*/ LoggingOps& Logger::buildLoggingOpsObject() noexcept
 {
     // Magic static: initialized exactly once, thread-safe (C++11 and later)
@@ -126,6 +132,21 @@ using namespace logger;
     // Invalid file-logging config used to leave this null and crash on dereference; fall back to console
     if (!pLoggingOps)
         pLoggingOps.reset(new ConsoleOps());
+#if defined(MAX_QUEUE_BYTES) || defined(MAX_RECORD_BYTES) || defined(OVERFLOW_POLICY_BLOCK)
+    {
+        QueueLimits limits;
+#ifdef MAX_QUEUE_BYTES
+        limits.maxQueuedBytes = static_cast<std::size_t>(MAX_QUEUE_BYTES);
+#endif
+#ifdef MAX_RECORD_BYTES
+        limits.maxRecordBytes = static_cast<std::size_t>(MAX_RECORD_BYTES);
+#endif
+#ifdef OVERFLOW_POLICY_BLOCK
+        limits.policy = OverflowPolicy::Block;
+#endif
+        pLoggingOps->setQueueLimits(limits);
+    }
+#endif
     return pLoggingOps;
     }();
     return *pLoggingOps;

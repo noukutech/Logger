@@ -63,6 +63,7 @@ docs/latex/
 
 ## CMake out-of-tree build directories
 build-cmake*/
+graphify-out/
 
 # Local test build directory
 build-test/
